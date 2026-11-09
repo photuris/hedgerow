@@ -86,7 +86,7 @@ pub fn Composer(thread: ThreadId, node: Option<String>, secret: Option<[u8; 16]>
         div { class: "composer",
             div { class: "composer-row",
                 textarea {
-                    rows: "2",
+                    rows: "1",
                     placeholder: if connected { "Message" } else { "Not connected" },
                     disabled: !connected,
                     value: "{input}",
