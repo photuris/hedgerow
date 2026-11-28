@@ -5,6 +5,7 @@
 #![allow(dead_code, reason = "harness helpers shared across UI test modules")]
 
 mod harness;
+mod shell;
 
 use std::time::{Duration, Instant};
 

@@ -1,0 +1,1329 @@
+//! Headless UI tests for the shell: sidebar, divider resizing, shortcuts,
+//! search, row context menu, archiving, and desktop notifications.
+
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use gpui_kit::{
+    AppContext as _, ElementId, InputEvent as _, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Pixels, Point, Role, TestAppContext,
+    base::test_support,
+    point, px,
+    test::{ElementSnapshot, TestWindowExt as _},
+};
+use hedgerow_core::model::{DeliveryStatus, Direction, NewMessage, NotifyMode, ThreadId};
+use hedgerow_core::notify::Post;
+use hedgerow_core::radio::IncomingMessage;
+use hedgerow_core::session::{Command, ConnState};
+
+use super::{
+    Fixture, button, device, has_text, in_app, main_text, other_node, page, raw_click, settle,
+    setup, value_of, wait_session,
+};
+use crate::app::{self, SettingsTab, View};
+use crate::format;
+use crate::notifier;
+use crate::views;
+
+/// A `sender_ts` no earlier push used, so the store never folds two pushes.
+fn fresh_ts() -> u32 {
+    static NEXT: AtomicU32 = AtomicU32::new(2_000_000_000);
+
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// An incoming channel message row on slot 0, not yet stored.
+fn incoming(text: &str) -> NewMessage {
+    NewMessage {
+        thread: ThreadId::Channel(0),
+        direction: Direction::In,
+        sender: Some("Alice".into()),
+        text: text.into(),
+        sender_ts: fresh_ts(),
+        received_at: app::now_secs(),
+        path_len: None,
+        snr: None,
+        status: DeliveryStatus::Received,
+    }
+}
+
+/// The direct thread with the demo contact Alice.
+fn alice() -> ThreadId {
+    ThreadId::Contact("a1".repeat(6))
+}
+
+/// A direct message row from Alice, not yet stored.
+fn direct_from_alice(text: &str) -> NewMessage {
+    NewMessage {
+        thread: alice(),
+        sender: None,
+        ..incoming(text)
+    }
+}
+
+/// Element id of the sidebar's resize handle.
+fn divider_id() -> ElementId {
+    ElementId::from(("resizable-handle", 0usize))
+}
+
+/// Whether both the sidebar and its divider are present in the window.
+fn sidebar_shown(cx: &mut TestAppContext, f: &Fixture) -> bool {
+    cx.update_window(f.window, |_, window, _| {
+        window.try_find("sidebar").is_some() && window.try_find(divider_id()).is_some()
+    })
+    .expect("query sidebar_shown")
+}
+
+/// Whether neither the sidebar nor its divider is present in the window.
+fn sidebar_gone(cx: &mut TestAppContext, f: &Fixture) -> bool {
+    cx.update_window(f.window, |_, window, _| {
+        window.try_find("sidebar").is_none() && window.try_find(divider_id()).is_none()
+    })
+    .expect("query sidebar_gone")
+}
+
+/// Measured bounds width of the element `id`.
+fn width_of(cx: &mut TestAppContext, f: &Fixture, id: impl Into<ElementId>) -> Pixels {
+    let id = id.into();
+
+    cx.update_window(f.window, |_, window, _| window.find(id).bounds().size.width)
+        .expect("read width")
+}
+
+/// Dispatches a raw pointer down on the divider's center, moves past the drag
+/// threshold, then moves to column `to` while holding the left mouse button,
+/// and settles.
+fn drag_divider(cx: &mut TestAppContext, f: &Fixture, to: f32) -> Pixels {
+    let start: Point<Pixels> = cx
+        .update_window(f.window, |_, window, _| {
+            window.find(divider_id()).bounds().center()
+        })
+        .expect("find divider");
+
+    cx.update_window(f.window, |_, window, cx| {
+        let modifiers = window.modifiers();
+
+        window.dispatch_event(
+            MouseMoveEvent {
+                position: start,
+                pressed_button: None,
+                modifiers,
+            }
+            .to_platform_input(),
+            cx,
+        );
+        window.dispatch_event(
+            MouseDownEvent {
+                button: MouseButton::Left,
+                position: start,
+                modifiers,
+                click_count: 1,
+                first_mouse: false,
+            }
+            .to_platform_input(),
+            cx,
+        );
+        // Move past the 2 px drag threshold to engage the handle's drag.
+        window.dispatch_event(
+            MouseMoveEvent {
+                position: point(start.x + px(3.), start.y),
+                pressed_button: Some(MouseButton::Left),
+                modifiers,
+            }
+            .to_platform_input(),
+            cx,
+        );
+        window.dispatch_event(
+            MouseMoveEvent {
+                position: point(px(to), start.y),
+                pressed_button: Some(MouseButton::Left),
+                modifiers,
+            }
+            .to_platform_input(),
+            cx,
+        );
+    })
+    .expect("drag divider");
+    settle(cx, f.window);
+
+    start.y
+}
+
+/// Dispatches a raw pointer move at `(x, y)` with `pressed` and settles.
+fn raw_move(cx: &mut TestAppContext, f: &Fixture, x: f32, y: Pixels, pressed: Option<MouseButton>) {
+    cx.update_window(f.window, |_, window, cx| {
+        let modifiers = window.modifiers();
+
+        window.dispatch_event(
+            MouseMoveEvent {
+                position: point(px(x), y),
+                pressed_button: pressed,
+                modifiers,
+            }
+            .to_platform_input(),
+            cx,
+        );
+    })
+    .expect("raw_move");
+    settle(cx, f.window);
+}
+
+/// Dispatches a raw left mouse-up at `(x, y)` and settles.
+fn raw_up(cx: &mut TestAppContext, f: &Fixture, x: f32, y: Pixels) {
+    cx.update_window(f.window, |_, window, cx| {
+        let modifiers = window.modifiers();
+
+        window.dispatch_event(
+            MouseUpEvent {
+                button: MouseButton::Left,
+                position: point(px(x), y),
+                modifiers,
+                click_count: 1,
+            }
+            .to_platform_input(),
+            cx,
+        );
+    })
+    .expect("raw_up");
+    settle(cx, f.window);
+}
+
+/// Clicks the unique non-dialog button whose accessible label (or tooltip
+/// description) equals `label`, then settles.
+fn click_button(cx: &mut TestAppContext, f: &Fixture, label: &str) {
+    let snap = button(cx, f.window, label, false);
+    let pos = snap.bounds().center();
+
+    cx.update_window(f.window, |_, window, cx| {
+        let modifiers = window.modifiers();
+
+        window.dispatch_event(
+            MouseMoveEvent {
+                position: pos,
+                pressed_button: None,
+                modifiers,
+            }
+            .to_platform_input(),
+            cx,
+        );
+        window.dispatch_event(
+            MouseDownEvent {
+                button: MouseButton::Left,
+                position: pos,
+                modifiers,
+                click_count: 1,
+                first_mouse: false,
+            }
+            .to_platform_input(),
+            cx,
+        );
+        window.dispatch_event(
+            MouseUpEvent {
+                button: MouseButton::Left,
+                position: pos,
+                modifiers,
+                click_count: 1,
+            }
+            .to_platform_input(),
+            cx,
+        );
+    })
+    .expect("click_button");
+    settle(cx, f.window);
+}
+
+/// Presses the platform secondary chord for `key` (Ctrl on Linux/Windows, Cmd
+/// on macOS) and settles.
+fn press_chord(cx: &mut TestAppContext, f: &Fixture, key: &str) {
+    let chord = format!("secondary-{key}");
+
+    cx.update_window(f.window, |_, window, cx| {
+        window.press(&chord, cx);
+    })
+    .expect("press_chord");
+    settle(cx, f.window);
+}
+
+/// Replaces the sidebar search box's text with `text` by clicking it, selecting
+/// all, clearing, and typing `text`, then settles.
+fn search_for(cx: &mut TestAppContext, f: &Fixture, text: &str) {
+    cx.update_window(f.window, |_, window, cx| {
+        window.click("search", cx);
+        window.press("secondary-a", cx);
+        window.press("backspace", cx);
+
+        if !text.is_empty() {
+            window.input(text, cx);
+        }
+    })
+    .expect("search_for");
+    settle(cx, f.window);
+}
+
+/// All rendered search result hit elements.
+fn results(cx: &mut TestAppContext, f: &Fixture) -> Vec<ElementSnapshot> {
+    cx.update_window(f.window, |_, window, _| window.find_all("search-hit"))
+        .expect("find search hits")
+}
+
+/// Concatenated painted text inside search result `hit` (so inline marked
+/// pieces join back into the original string).
+fn hit_text(cx: &mut TestAppContext, f: &Fixture, hit: &ElementSnapshot) -> String {
+    let path = hit.path().to_vec();
+
+    cx.update_window(f.window, |_, window, _| {
+        test_support::texts(window)
+            .into_iter()
+            .filter(|t| t.path().starts_with(&path))
+            .map(|t| t.text().to_string())
+            .collect::<Vec<_>>()
+            .join("")
+    })
+    .expect("read hit text")
+}
+
+/// Every marked segment's painted text in paint order.
+fn marks(cx: &mut TestAppContext, f: &Fixture) -> Vec<String> {
+    cx.update_window(f.window, |_, window, _| {
+        test_support::texts(window)
+            .into_iter()
+            .filter(|t| {
+                t.path().iter().any(
+                    |id| matches!(id, ElementId::NamedInteger(name, _) if name.as_ref() == "mark"),
+                )
+            })
+            .map(|t| t.text().to_string())
+            .collect()
+    })
+    .expect("read marks")
+}
+
+/// The newest stored message of the demo node that contains `needle`.
+fn found(cx: &mut TestAppContext, f: &Fixture, needle: &str) -> hedgerow_core::model::Message {
+    cx.update(|cx| {
+        let ui = f.ui.read(cx);
+        let node = ui.node.clone().unwrap();
+
+        ui.store
+            .search(&node, needle, 1)
+            .unwrap()
+            .pop()
+            .unwrap_or_else(|| panic!("no stored message contains {needle:?}"))
+    })
+}
+
+/// Unread count of `thread` on `node`.
+fn unread_of(cx: &mut TestAppContext, f: &Fixture, node: &str, thread: &ThreadId) -> u32 {
+    cx.update(|cx| {
+        f.ui.read(cx)
+            .store
+            .threads(node)
+            .unwrap()
+            .into_iter()
+            .find(|t| t.thread == *thread)
+            .unwrap()
+            .unread
+    })
+}
+
+/// The stored notification mode of `thread` on `node`.
+fn mode_of(cx: &mut TestAppContext, f: &Fixture, node: &str, thread: &ThreadId) -> NotifyMode {
+    cx.update(|cx| {
+        f.ui.read(cx)
+            .store
+            .threads(node)
+            .unwrap()
+            .into_iter()
+            .find(|t| t.thread == *thread)
+            .unwrap()
+            .notify
+    })
+}
+
+/// Element id for the sidebar row of `thread`.
+fn thread_row_id(thread: &ThreadId) -> ElementId {
+    views::keyed_id("thread-row", format!("{}:{}", thread.kind(), thread.key()))
+}
+
+/// Finds the sidebar thread row whose accessible label equals `title`.
+fn row_titled(cx: &mut TestAppContext, f: &Fixture, title: &str) -> ElementSnapshot {
+    cx.update_window(f.window, |_, window, _| {
+        window
+            .within("sidebar")
+            .find_all_by_label(title)
+            .into_iter()
+            .find(|el| {
+                el.path().iter().any(|id| {
+                    matches!(id, ElementId::NamedChild(parent, _) if parent.as_ref() == &ElementId::from("thread-row"))
+                })
+            })
+            .unwrap_or_else(|| panic!("row {title:?} missing"))
+    })
+    .expect("find row_titled")
+}
+
+/// Opens the right-click menu of the sidebar row titled `title`.
+fn open_row_menu(cx: &mut TestAppContext, f: &Fixture, title: &str) {
+    let row = row_titled(cx, f, title);
+    let pos = row.bounds().center();
+
+    cx.update_window(f.window, |_, window, cx| {
+        let modifiers = window.modifiers();
+
+        window.dispatch_event(
+            MouseMoveEvent {
+                position: pos,
+                pressed_button: None,
+                modifiers,
+            }
+            .to_platform_input(),
+            cx,
+        );
+        window.dispatch_event(
+            MouseDownEvent {
+                button: MouseButton::Right,
+                position: pos,
+                modifiers,
+                click_count: 1,
+                first_mouse: false,
+            }
+            .to_platform_input(),
+            cx,
+        );
+        window.dispatch_event(
+            MouseUpEvent {
+                button: MouseButton::Right,
+                position: pos,
+                modifiers,
+                click_count: 1,
+            }
+            .to_platform_input(),
+            cx,
+        );
+    })
+    .expect("open_row_menu");
+    settle(cx, f.window);
+}
+
+/// Queues a direct message `text` on the radio for `thread`, waits until the
+/// session has stored it and the notifier has handled it, and returns its row
+/// id.
+fn push_and_wait(cx: &mut TestAppContext, f: &Fixture, thread: ThreadId, text: &str) -> i64 {
+    let node = device(cx, f).node_id;
+
+    f.fake.push_incoming(IncomingMessage {
+        thread,
+        sender: None,
+        text: text.into(),
+        sender_ts: fresh_ts(),
+        path_len: None,
+        snr: None,
+    });
+
+    let mut id = None;
+
+    for _ in 0..500 {
+        settle(cx, f.window);
+
+        let row = cx.update(|cx| f.ui.read(cx).store.search(&node, text, 1).unwrap().pop());
+
+        if let Some(row) = row {
+            id = Some(row.id);
+
+            break;
+        }
+    }
+
+    let id = id.unwrap_or_else(|| panic!("{text:?} was never stored"));
+
+    for _ in 0..500 {
+        if notifier::handled(id) {
+            return id;
+        }
+
+        settle(cx, f.window);
+    }
+
+    panic!("the notifier never handled row {id}");
+}
+
+/// Makes the UI show another radio than the one the session holds.
+fn show_other_node(cx: &mut TestAppContext, f: &Fixture) {
+    in_app(cx, f, |ui, cx| {
+        ui.node = Some(other_node());
+        cx.notify();
+    });
+}
+
+/// Checks whether a button with accessible label `label` exists inside
+/// `row-menu`.
+fn has_menu_button(cx: &mut TestAppContext, f: &Fixture, label: &str) -> bool {
+    cx.update_window(f.window, |_, window, _| {
+        window
+            .within("row-menu")
+            .find_all_by_role(Role::Button)
+            .into_iter()
+            .any(|el| el.label() == Some(label))
+    })
+    .expect("query row-menu buttons")
+}
+
+#[gpui_kit::test]
+fn sidebar_divider_drag_sets_the_width_and_clamps_at_both_ends(cx: &mut TestAppContext) {
+    let f = setup("contacts", cx);
+
+    assert_eq!(cx.update(|cx| f.ui.read(cx).sidebar_width), 260);
+    assert_eq!(width_of(cx, &f, "sidebar"), px(260.));
+
+    let y = drag_divider(cx, &f, 300.0);
+
+    assert_eq!(cx.update(|cx| f.ui.read(cx).sidebar_width), 300);
+    assert_eq!(width_of(cx, &f, "sidebar"), px(300.));
+    assert_eq!(width_of(cx, &f, "main"), px(900.));
+
+    raw_move(cx, &f, 9000.0, y, Some(MouseButton::Left));
+    assert_eq!(cx.update(|cx| f.ui.read(cx).sidebar_width), 480);
+    assert_eq!(width_of(cx, &f, "sidebar"), px(480.));
+
+    raw_move(cx, &f, -9000.0, y, Some(MouseButton::Left));
+    assert_eq!(cx.update(|cx| f.ui.read(cx).sidebar_width), 180);
+    assert_eq!(width_of(cx, &f, "sidebar"), px(180.));
+
+    raw_up(cx, &f, 180.0, y);
+}
+
+#[gpui_kit::test]
+fn sidebar_divider_moves_without_a_drag_change_nothing(cx: &mut TestAppContext) {
+    let f = setup("contacts", cx);
+
+    raw_move(cx, &f, 400.0, px(100.), None);
+
+    assert_eq!(cx.update(|cx| f.ui.read(cx).sidebar_width), 260);
+    assert_eq!(width_of(cx, &f, "sidebar"), px(260.));
+}
+
+#[gpui_kit::test]
+fn sidebar_divider_drag_stops_on_mouse_up_and_keeps_the_config_in_step(cx: &mut TestAppContext) {
+    let f = setup("contacts", cx);
+    let y = drag_divider(cx, &f, 320.0);
+
+    assert!(
+        cx.update_window(f.window, |_, window, _| {
+            window.try_find("sidebar-resizing").is_some()
+        })
+        .unwrap(),
+        "dragging marker must be present while resizing"
+    );
+
+    raw_up(cx, &f, 320.0, y);
+    raw_move(cx, &f, 400.0, y, None);
+
+    assert_eq!(
+        cx.update(|cx| f.ui.read(cx).sidebar_width),
+        320,
+        "no drag after the button is up"
+    );
+    assert_eq!(cx.update(|cx| f.ui.read(cx).config.ui.sidebar_width), 320);
+    assert!(
+        cx.update_window(f.window, |_, window, _| {
+            window.try_find("sidebar-resizing").is_none()
+        })
+        .unwrap(),
+        "dragging marker must clear after mouse up"
+    );
+}
+
+#[gpui_kit::test]
+fn sidebar_toggle_button_collapses_and_reopens_keeping_the_width(cx: &mut TestAppContext) {
+    let f = setup("contacts", cx);
+    let y = drag_divider(cx, &f, 330.0);
+
+    raw_up(cx, &f, 330.0, y);
+    assert!(sidebar_shown(cx, &f));
+
+    let hide_label = format!("Hide sidebar ({})", format::chord("B"));
+    let show_label = format!("Show sidebar ({})", format::chord("B"));
+
+    click_button(cx, &f, &hide_label);
+    assert!(
+        sidebar_gone(cx, &f),
+        "collapsed means no sidebar and no divider"
+    );
+    assert_eq!(
+        width_of(cx, &f, "main"),
+        px(1200.),
+        "only the main column is left"
+    );
+
+    click_button(cx, &f, &show_label);
+    assert!(sidebar_shown(cx, &f));
+    assert_eq!(cx.update(|cx| f.ui.read(cx).sidebar_width), 330);
+    assert_eq!(width_of(cx, &f, "sidebar"), px(330.));
+}
+
+#[gpui_kit::test]
+fn sidebar_folds_in_a_narrow_window_and_returns_when_it_widens(cx: &mut TestAppContext) {
+    let f = setup("contacts", cx);
+    let width = cx.update(|cx| f.ui.read(cx).sidebar_width);
+    let resize = |cx: &mut TestAppContext, w: u32| {
+        in_app(cx, &f, |ui, cx| ui.set_window_width(f64::from(w), cx));
+        settle(cx, f.window);
+    };
+    let hide_label = format!("Hide sidebar ({})", format::chord("B"));
+    let show_label = format!("Show sidebar ({})", format::chord("B"));
+
+    resize(cx, width + 360);
+    assert!(
+        sidebar_shown(cx, &f),
+        "room for the sidebar and the main pane"
+    );
+
+    resize(cx, width + 359);
+    assert!(sidebar_gone(cx, &f), "too narrow folds it");
+
+    resize(cx, width + 360);
+    assert!(
+        sidebar_shown(cx, &f),
+        "widening brings a folded sidebar back"
+    );
+
+    click_button(cx, &f, &hide_label);
+    resize(cx, 400);
+    resize(cx, 1200);
+    assert!(
+        sidebar_gone(cx, &f),
+        "a sidebar hidden by hand stays hidden"
+    );
+
+    click_button(cx, &f, &show_label);
+    resize(cx, 400);
+    assert!(sidebar_gone(cx, &f), "narrowing folds it again");
+
+    click_button(cx, &f, &show_label);
+    resize(cx, 1200);
+    assert!(
+        sidebar_shown(cx, &f),
+        "a sidebar shown by hand while narrow stays shown"
+    );
+}
+
+#[gpui_kit::test]
+fn sidebar_ctrl_b_toggles_and_other_chords_do_not(cx: &mut TestAppContext) {
+    let f = setup("contacts", cx);
+
+    press_chord(cx, &f, "b");
+    assert!(sidebar_gone(cx, &f));
+
+    press_chord(cx, &f, "b");
+    assert!(sidebar_shown(cx, &f));
+
+    cx.update_window(f.window, |_, window, cx| {
+        window.press("b", cx);
+        window.press("secondary-x", cx);
+    })
+    .unwrap();
+    settle(cx, f.window);
+    assert!(sidebar_shown(cx, &f), "a bare b and Ctrl+X leave it alone");
+}
+
+#[gpui_kit::test]
+fn search_ctrl_f_opens_a_collapsed_sidebar_and_asks_the_box_for_focus(cx: &mut TestAppContext) {
+    let f = setup("contacts", cx);
+
+    in_app(cx, &f, |ui, cx| ui.toggle_sidebar(cx));
+    settle(cx, f.window);
+    assert!(sidebar_gone(cx, &f));
+
+    press_chord(cx, &f, "f");
+
+    assert!(sidebar_shown(cx, &f));
+    assert!(
+        !cx.update(|cx| f.ui.read(cx).focus_search),
+        "the search box took the focus request"
+    );
+    assert_eq!(
+        cx.update_window(f.window, |_, window, _| window.find("search").focused())
+            .unwrap(),
+        Some(true),
+        "the search box must have keyboard focus"
+    );
+}
+
+#[gpui_kit::test]
+fn search_two_characters_show_matching_results_and_update_as_you_type(cx: &mut TestAppContext) {
+    let f = setup("contacts", cx);
+
+    search_for(cx, &f, "a");
+    assert!(results(cx, &f).is_empty(), "one character shows no results");
+    assert_eq!(cx.update(|cx| f.ui.read(cx).view.clone()), View::Contacts);
+
+    search_for(cx, &f, "ANTENNA");
+
+    let shown = results(cx, &f);
+
+    assert_eq!(shown.len(), 1, "{:?}", page(cx, f.window));
+
+    let text = hit_text(cx, &f, &shown[0]);
+
+    assert!(
+        text.contains("Can you bring the antenna on Saturday?"),
+        "{text}"
+    );
+    assert!(text.contains("Bob"), "the thread title: {text}");
+    assert_eq!(marks(cx, &f), ["antenna"], "the text's own case is kept");
+
+    search_for(cx, &f, "net");
+
+    let shown = results(cx, &f);
+
+    assert_eq!(shown.len(), 1, "{:?}", page(cx, f.window));
+
+    let text = hit_text(cx, &f, &shown[0]);
+
+    assert!(text.contains("Net starts at 8pm"), "{text}");
+    assert!(text.contains("Alice"), "the sender: {text}");
+    assert_eq!(marks(cx, &f), ["Net"]);
+    assert!(!main_text(cx, f.window).contains("antenna"));
+    assert!(matches!(
+        cx.update(|cx| f.ui.read(cx).view.clone()),
+        View::Search(_)
+    ));
+}
+
+#[gpui_kit::test]
+fn search_sender_matches_are_marked_too(cx: &mut TestAppContext) {
+    let f = setup("contacts", cx);
+
+    search_for(cx, &f, "carol");
+
+    assert_eq!(results(cx, &f).len(), 1);
+    assert_eq!(marks(cx, &f), ["Carol"]);
+}
+
+#[gpui_kit::test]
+fn search_lists_at_most_200_results(cx: &mut TestAppContext) {
+    let f = setup("contacts", cx);
+    let node = cx.update(|cx| f.ui.read(cx).node.clone().unwrap());
+
+    in_app(cx, &f, |ui, cx| {
+        for n in 0..250 {
+            ui.store
+                .insert_message(&node, &incoming(&format!("bulk line {n}")))
+                .unwrap();
+        }
+
+        ui.bump(cx);
+    });
+    search_for(cx, &f, "bulk line");
+
+    assert_eq!(results(cx, &f).len(), 200);
+}
+
+#[gpui_kit::test]
+fn search_miss_says_no_messages_match(cx: &mut TestAppContext) {
+    let f = setup("contacts", cx);
+
+    search_for(cx, &f, "zzzz");
+
+    assert!(results(cx, &f).is_empty());
+    assert!(main_text(cx, f.window).contains("No messages match"));
+}
+
+#[gpui_kit::test]
+#[ignore = "needs the chat view"]
+fn search_click_on_a_result_opens_its_thread_at_the_message(cx: &mut TestAppContext) {
+    let f = setup("contacts", cx);
+    let hit = found(cx, &f, "antenna");
+
+    search_for(cx, &f, "antenna");
+    raw_click(
+        cx,
+        f.window,
+        ("search-hit-row", u64::try_from(hit.id).unwrap()),
+    );
+    settle(cx, f.window);
+
+    assert_eq!(
+        cx.update(|cx| f.ui.read(cx).view.clone()),
+        View::Thread(hit.thread.clone())
+    );
+    assert!(
+        cx.update_window(f.window, |_, window, _| {
+            window
+                .try_find(("flash", u64::try_from(hit.id).unwrap()))
+                .is_some()
+        })
+        .unwrap(),
+        "the found message is highlighted"
+    );
+    assert_eq!(
+        cx.update(|cx| f.ui.read(cx).reveal),
+        None,
+        "the request is used up"
+    );
+    assert_eq!(
+        cx.update(|cx| f.ui.read(cx).search.clone()),
+        "antenna",
+        "the box keeps its text"
+    );
+}
+
+#[gpui_kit::test]
+#[ignore = "needs the chat view"]
+fn search_click_loads_a_message_older_than_the_newest_500(cx: &mut TestAppContext) {
+    let f = setup("contacts", cx);
+    let node = cx.update(|cx| f.ui.read(cx).node.clone().unwrap());
+    let oldest = in_app(cx, &f, |ui, cx| {
+        let oldest = ui
+            .store
+            .insert_message(&node, &incoming("zebra crossing ahead"))
+            .unwrap()
+            .unwrap();
+
+        for n in 0..600 {
+            ui.store
+                .insert_message(&node, &incoming(&format!("filler {n}")))
+                .unwrap();
+        }
+
+        ui.bump(cx);
+
+        oldest
+    });
+    let oldest_key = u64::try_from(oldest).unwrap();
+
+    in_app(cx, &f, |ui, cx| ui.select(ThreadId::Channel(0), cx));
+    settle(cx, f.window);
+    assert!(
+        cx.update_window(f.window, |_, window, _| {
+            window.try_find(("msg", oldest_key)).is_none()
+        })
+        .unwrap(),
+        "a plain open shows only the newest 500"
+    );
+
+    search_for(cx, &f, "zebra");
+    raw_click(cx, f.window, ("search-hit-row", oldest_key));
+    settle(cx, f.window);
+
+    assert!(
+        cx.update_window(f.window, |_, window, _| {
+            window.try_find(("flash", oldest_key)).is_some()
+        })
+        .unwrap()
+    );
+}
+
+#[gpui_kit::test]
+fn search_escape_clears_the_box_and_returns_to_the_previous_view(cx: &mut TestAppContext) {
+    let f = setup("thread:channel:0", cx);
+
+    search_for(cx, &f, "antenna");
+    assert!(matches!(
+        cx.update(|cx| f.ui.read(cx).view.clone()),
+        View::Search(_)
+    ));
+
+    cx.update_window(f.window, |_, window, cx| {
+        window.press("escape", cx);
+    })
+    .unwrap();
+    settle(cx, f.window);
+
+    assert_eq!(
+        cx.update(|cx| f.ui.read(cx).view.clone()),
+        View::Thread(ThreadId::Channel(0))
+    );
+    assert_eq!(value_of(cx, f.window, "search"), "");
+    assert!(results(cx, &f).is_empty());
+}
+
+#[gpui_kit::test]
+fn search_shortening_the_text_returns_to_the_previous_view(cx: &mut TestAppContext) {
+    let f = setup("contacts", cx);
+
+    search_for(cx, &f, "antenna");
+    assert!(matches!(
+        cx.update(|cx| f.ui.read(cx).view.clone()),
+        View::Search(_)
+    ));
+
+    search_for(cx, &f, "a");
+
+    assert_eq!(cx.update(|cx| f.ui.read(cx).view.clone()), View::Contacts);
+    assert_eq!(value_of(cx, f.window, "search"), "a");
+}
+
+#[gpui_kit::test]
+fn search_result_drawn_for_another_node_opens_nothing_and_marks_nothing_read(
+    cx: &mut TestAppContext,
+) {
+    let f = setup("contacts", cx);
+
+    search_for(cx, &f, "antenna");
+
+    let hit_msg = found(cx, &f, "antenna");
+    let hit_id = ("search-hit-row", u64::try_from(hit_msg.id).unwrap());
+    let thread = hit_msg.thread;
+
+    f.session.send(Command::Disconnect);
+    wait_session(&f, |s| *s == ConnState::Disconnected);
+    f.fake.state().device.node_id = other_node();
+    f.session.send(Command::Connect);
+    wait_session(
+        &f,
+        |s| matches!(s, ConnState::Connected(d) if d.node_id == other_node()),
+    );
+
+    let mut unread = incoming("B has private unread history");
+
+    unread.thread = thread.clone();
+    cx.update(|cx| {
+        f.ui.read(cx)
+            .store
+            .insert_message(&other_node(), &unread)
+            .unwrap();
+    });
+    assert_eq!(unread_of(cx, &f, &other_node(), &thread), 1);
+
+    // Apply B's state and dispatch the click on A's painted hit in one window
+    // update so the test platform does not redraw between them.
+    let next_state = f.session.state();
+
+    cx.update_window(f.window, |_, window, cx| {
+        f.ui.update(cx, |ui, cx| ui.apply_state(next_state, cx));
+
+        let target = window
+            .try_find(hit_id)
+            .expect("stale search hit must still be painted before raw dispatch");
+
+        assert!(target.visible());
+
+        let position = target.bounds().center();
+        let modifiers = window.modifiers();
+
+        window.dispatch_event(
+            MouseMoveEvent {
+                position,
+                pressed_button: None,
+                modifiers,
+            }
+            .to_platform_input(),
+            cx,
+        );
+        window.dispatch_event(
+            MouseDownEvent {
+                button: MouseButton::Left,
+                position,
+                modifiers,
+                click_count: 1,
+                first_mouse: false,
+            }
+            .to_platform_input(),
+            cx,
+        );
+        window.dispatch_event(
+            MouseUpEvent {
+                button: MouseButton::Left,
+                position,
+                modifiers,
+                click_count: 1,
+            }
+            .to_platform_input(),
+            cx,
+        );
+    })
+    .unwrap();
+    settle(cx, f.window);
+
+    assert_eq!(unread_of(cx, &f, &other_node(), &thread), 1);
+    assert!(matches!(
+        cx.update(|cx| f.ui.read(cx).view.clone()),
+        View::Search(_)
+    ));
+    assert_eq!(
+        cx.update(|cx| f.ui.read(cx).toast.clone()).as_deref(),
+        Some("The radio changed; action cancelled")
+    );
+    assert!(has_text(
+        cx,
+        f.window,
+        "The radio changed; action cancelled"
+    ));
+}
+
+#[gpui_kit::test]
+fn search_result_for_a_replaced_channel_opens_nothing_and_marks_nothing_read(
+    cx: &mut TestAppContext,
+) {
+    let f = setup("contacts", cx);
+    let node = cx.update(|cx| f.ui.read(cx).node.clone().unwrap());
+    let hit_id = cx.update(|cx| {
+        f.ui.read(cx)
+            .store
+            .insert_message(&node, &incoming("zebra crossing"))
+            .unwrap()
+            .unwrap()
+    });
+
+    search_for(cx, &f, "zebra");
+
+    let row_id = ("search-hit-row", u64::try_from(hit_id).unwrap());
+
+    cx.update(|cx| {
+        let store = &f.ui.read(cx).store;
+        let mut channels = store.channels(&node).unwrap();
+
+        channels[0].secret = [0xEE; 16];
+        store.replace_channels(&node, &channels).unwrap();
+        store
+            .insert_message(&node, &incoming("fresh unread in the new channel"))
+            .unwrap();
+    });
+    assert!(
+        cx.update_window(f.window, |_, window, _| window.try_find(row_id).is_some())
+            .unwrap(),
+        "stale search hit must still be painted before raw dispatch"
+    );
+
+    raw_click(cx, f.window, row_id);
+    settle(cx, f.window);
+
+    assert!(matches!(
+        cx.update(|cx| f.ui.read(cx).view.clone()),
+        View::Search(_)
+    ));
+    assert_eq!(
+        unread_of(cx, &f, &node, &ThreadId::Channel(0)),
+        1,
+        "the new channel's unread must stay"
+    );
+    assert_eq!(
+        cx.update(|cx| f.ui.read(cx).toast.clone()).as_deref(),
+        Some("The radio changed; action cancelled")
+    );
+    assert!(has_text(
+        cx,
+        f.window,
+        "The radio changed; action cancelled"
+    ));
+}
+
+#[gpui_kit::test]
+fn ctrl_b_in_the_search_box_leaves_the_sidebar_open(cx: &mut TestAppContext) {
+    let f = setup("contacts", cx);
+
+    cx.update_window(f.window, |_, window, cx| {
+        window.click("search", cx);
+        window.press("secondary-b", cx);
+    })
+    .unwrap();
+    settle(cx, f.window);
+
+    assert!(sidebar_shown(cx, &f));
+}
+
+#[gpui_kit::test]
+fn ctrl_b_outside_inputs_still_toggles_the_sidebar(cx: &mut TestAppContext) {
+    let f = setup("thread:channel:0", cx);
+
+    press_chord(cx, &f, "b");
+    assert!(sidebar_gone(cx, &f));
+
+    press_chord(cx, &f, "b");
+    assert!(sidebar_shown(cx, &f));
+}
+
+#[gpui_kit::test]
+fn ctrl_comma_opens_settings_once(cx: &mut TestAppContext) {
+    let f = setup("thread:channel:0", cx);
+
+    press_chord(cx, &f, ",");
+
+    assert_eq!(
+        cx.update(|cx| f.ui.read(cx).view.clone()),
+        View::Settings(SettingsTab::Connection)
+    );
+
+    in_app(cx, &f, |ui, cx| ui.open_settings(SettingsTab::Device, cx));
+    press_chord(cx, &f, ",");
+
+    assert_eq!(
+        cx.update(|cx| f.ui.read(cx).view.clone()),
+        View::Settings(SettingsTab::Device)
+    );
+
+    in_app(cx, &f, |ui, cx| ui.close_settings(cx));
+
+    assert_eq!(
+        cx.update(|cx| f.ui.read(cx).view.clone()),
+        View::Thread(ThreadId::Channel(0))
+    );
+}
+
+#[gpui_kit::test]
+fn notification_for_a_direct_message_when_unfocused(cx: &mut TestAppContext) {
+    let f = setup("contacts", cx);
+
+    app::set_test_focus(false);
+
+    let id = push_and_wait(cx, &f, alice(), "pingalpha");
+    let posted = notifier::take_posted();
+
+    assert_eq!(posted.len(), 1, "{posted:?}");
+    assert_eq!(posted[0].id, id);
+    assert_eq!(posted[0].count, 1);
+    assert_eq!(posted[0].body, "pingalpha");
+}
+
+#[gpui_kit::test]
+fn no_notification_while_focused(cx: &mut TestAppContext) {
+    let f = setup("contacts", cx);
+
+    push_and_wait(cx, &f, alice(), "pingbravo");
+
+    assert_eq!(notifier::take_posted(), Vec::<Post>::new());
+}
+
+#[gpui_kit::test]
+fn muted_from_the_row_menu_stays_silent(cx: &mut TestAppContext) {
+    let f = setup("contacts", cx);
+    let node = device(cx, &f).node_id;
+
+    open_row_menu(cx, &f, "Alice");
+    click_button(cx, &f, "Mute");
+
+    assert_eq!(mode_of(cx, &f, &node, &alice()), NotifyMode::Mute);
+
+    let muted_id = views::keyed_id("muted", format!("contact:{}", alice().key()));
+
+    assert!(
+        cx.update_window(f.window, |_, window, _| window.try_find(muted_id).is_some())
+            .unwrap(),
+        "the muted row shows the bell-off icon"
+    );
+
+    app::set_test_focus(false);
+    push_and_wait(cx, &f, alice(), "pingcharlie");
+
+    assert_eq!(notifier::take_posted(), Vec::<Post>::new());
+}
+
+#[gpui_kit::test]
+fn archive_from_the_row_menu_hides_the_dm_until_it_hears_again(cx: &mut TestAppContext) {
+    let f = setup("contacts", cx);
+
+    open_row_menu(cx, &f, "Alice");
+    click_button(cx, &f, "Archive");
+
+    assert!(
+        cx.update_window(f.window, |_, window, _| {
+            window.try_find(thread_row_id(&alice())).is_none()
+        })
+        .unwrap(),
+        "the archived row is gone"
+    );
+
+    push_and_wait(cx, &f, alice(), "pingecho");
+
+    row_titled(cx, &f, "Alice");
+}
+
+#[gpui_kit::test]
+fn unarchive_from_the_archived_group_lists_the_dm_again(cx: &mut TestAppContext) {
+    let f = setup("contacts", cx);
+
+    open_row_menu(cx, &f, "Alice");
+    click_button(cx, &f, "Archive");
+    click_button(cx, &f, "Show archived (1)");
+    open_row_menu(cx, &f, "Alice");
+    click_button(cx, &f, "Unarchive");
+
+    row_titled(cx, &f, "Alice");
+    assert!(
+        !page(cx, f.window)
+            .iter()
+            .any(|t| t.starts_with("Hide archived")),
+        "the archived group is gone once it is empty"
+    );
+}
+
+#[gpui_kit::test]
+fn row_menu_offers_no_archive_for_a_channel(cx: &mut TestAppContext) {
+    let f = setup("contacts", cx);
+    let node = device(cx, &f).node_id;
+    let title = cx.update(|cx| {
+        f.ui.read(cx)
+            .store
+            .threads(&node)
+            .unwrap()
+            .into_iter()
+            .find(|t| t.thread == ThreadId::Channel(0))
+            .unwrap()
+            .title
+    });
+
+    open_row_menu(cx, &f, &title);
+    button(cx, f.window, "Mark as read", false);
+
+    assert!(
+        !has_menu_button(cx, &f, "Archive") && !has_text(cx, f.window, "Archive"),
+        "a channel row menu has no Archive"
+    );
+}
+
+#[gpui_kit::test]
+fn row_menu_marks_the_current_mode(cx: &mut TestAppContext) {
+    let f = setup("contacts", cx);
+    let node = device(cx, &f).node_id;
+    let title = cx.update(|cx| {
+        f.ui.read(cx)
+            .store
+            .threads(&node)
+            .unwrap()
+            .into_iter()
+            .find(|t| t.thread == ThreadId::Channel(0))
+            .unwrap()
+            .title
+    });
+
+    open_row_menu(cx, &f, &title);
+
+    button(cx, f.window, "✓ Mentions only", false);
+    assert!(
+        cx.update_window(f.window, |_, window, _| {
+            window
+                .try_find(views::keyed_id("menu-check", "Mentions only"))
+                .is_some()
+        })
+        .unwrap()
+    );
+    button(cx, f.window, "All messages", false);
+    assert!(
+        cx.update_window(f.window, |_, window, _| {
+            window
+                .try_find(views::keyed_id("menu-check", "All messages"))
+                .is_none()
+        })
+        .unwrap()
+    );
+
+    click_button(cx, &f, "All messages");
+    open_row_menu(cx, &f, &title);
+
+    button(cx, f.window, "✓ All messages", false);
+    assert!(
+        cx.update_window(f.window, |_, window, _| {
+            window
+                .try_find(views::keyed_id("menu-check", "All messages"))
+                .is_some()
+        })
+        .unwrap()
+    );
+    button(cx, f.window, "Mentions only", false);
+    assert!(
+        cx.update_window(f.window, |_, window, _| {
+            window
+                .try_find(views::keyed_id("menu-check", "Mentions only"))
+                .is_none()
+        })
+        .unwrap()
+    );
+}
+
+#[gpui_kit::test]
+fn posts_even_when_the_ui_node_lags(cx: &mut TestAppContext) {
+    let f = setup("contacts", cx);
+    let node = device(cx, &f).node_id;
+
+    show_other_node(cx, &f);
+    app::set_test_focus(false);
+
+    push_and_wait(cx, &f, alice(), "pingdelta");
+
+    let posted = notifier::take_posted();
+
+    assert_eq!(posted.len(), 1, "{posted:?}");
+    assert_eq!(posted[0].node, node);
+}
+
+#[gpui_kit::test]
+fn notification_click_opens_the_rows_thread(cx: &mut TestAppContext) {
+    let f = setup("contacts", cx);
+    let node = device(cx, &f).node_id;
+    let id = cx.update(|cx| {
+        f.ui.read(cx)
+            .store
+            .insert_message(&node, &direct_from_alice("clickme"))
+            .unwrap()
+            .unwrap()
+    });
+
+    in_app(cx, &f, |ui, cx| ui.open_notification(&node, id, cx));
+    settle(cx, f.window);
+
+    assert_eq!(
+        cx.update(|cx| f.ui.read(cx).view.clone()),
+        View::Thread(alice())
+    );
+}
+
+#[gpui_kit::test]
+fn notification_click_for_another_radio_is_ignored(cx: &mut TestAppContext) {
+    let f = setup("contacts", cx);
+    let id = cx.update(|cx| {
+        f.ui.read(cx)
+            .store
+            .insert_message(&other_node(), &direct_from_alice("elsewhere"))
+            .unwrap()
+            .unwrap()
+    });
+
+    show_other_node(cx, &f);
+    in_app(cx, &f, |ui, cx| ui.open_notification(&other_node(), id, cx));
+    settle(cx, f.window);
+
+    assert_eq!(cx.update(|cx| f.ui.read(cx).view.clone()), View::Contacts);
+}
+
+#[gpui_kit::test]
+fn notification_click_waits_for_the_ui_node(cx: &mut TestAppContext) {
+    let f = setup("contacts", cx);
+    let node = device(cx, &f).node_id;
+    let id = cx.update(|cx| {
+        f.ui.read(cx)
+            .store
+            .insert_message(&node, &direct_from_alice("not yet"))
+            .unwrap()
+            .unwrap()
+    });
+
+    show_other_node(cx, &f);
+    in_app(cx, &f, |ui, cx| ui.open_notification(&node, id, cx));
+    settle(cx, f.window);
+
+    assert_eq!(cx.update(|cx| f.ui.read(cx).view.clone()), View::Contacts);
+}
+
+#[gpui_kit::test]
+fn notification_click_for_a_replaced_channel_is_ignored(cx: &mut TestAppContext) {
+    let f = setup("contacts", cx);
+    let node = device(cx, &f).node_id;
+    let id = cx.update(|cx| {
+        let store = &f.ui.read(cx).store;
+        let id = store
+            .insert_message(&node, &incoming("old channel text"))
+            .unwrap()
+            .unwrap();
+        let mut channels = store.channels(&node).unwrap();
+
+        channels[0].secret = [0xEE; 16];
+        store.replace_channels(&node, &channels).unwrap();
+
+        id
+    });
+
+    in_app(cx, &f, |ui, cx| ui.open_notification(&node, id, cx));
+    settle(cx, f.window);
+
+    assert_eq!(cx.update(|cx| f.ui.read(cx).view.clone()), View::Contacts);
+}

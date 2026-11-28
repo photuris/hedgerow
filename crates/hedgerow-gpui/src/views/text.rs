@@ -1,7 +1,5 @@
 //! Text helpers that paint strings and record them for headless UI tests.
 
-#![allow(dead_code, reason = "text helpers used by views")]
-
 use gpui_kit::{IntoElement, ParentElement as _, SharedString, base::TestTextExt as _, div};
 
 /// Draws `s` and records the exact string for UI test queries.

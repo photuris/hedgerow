@@ -6,8 +6,16 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gpui_kit::{
     AppContext as _, ClipboardItem, Context, Entity, FocusHandle, InteractiveElement as _,
-    IntoElement, KeyBinding, ParentElement as _, Render, Styled as _, Subscription, Task,
-    TestSupportExt as _, Window, component::ActiveTheme as _, div, prelude::FluentBuilder as _,
+    IntoElement, KeyBinding, ParentElement as _, Render, ScrollHandle, Styled as _, Subscription,
+    Task, TestSupportExt as _, Window,
+    component::{
+        ActiveTheme as _, IconName, Sizable as _,
+        button::{Button, ButtonVariants as _},
+        resizable::{ResizableState, h_resizable, resizable_panel},
+    },
+    div,
+    prelude::FluentBuilder as _,
+    px,
 };
 use hedgerow_core::config::Config;
 use hedgerow_core::model::{Channel, NotifyMode, ThreadId};
@@ -18,9 +26,10 @@ use hedgerow_core::text;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::mpsc::unbounded_channel;
 
+use crate::format;
 use crate::notifier;
 use crate::theme::{self, Theme, Watcher};
-use crate::views;
+use crate::views::{self, layers::LayerStack, sidebar::Sidebar};
 
 /// How long a toast stays up.
 const TOAST_SECS: u64 = 4;
@@ -91,6 +100,7 @@ pub fn key_bindings() -> Vec<KeyBinding> {
             OpenSettings,
             Some("(Shell || (Shell > Input)) && !Modal"),
         ),
+        KeyBinding::new("escape", Close, Some("Shell || (Shell > Input)")),
     ]
 }
 
@@ -358,10 +368,8 @@ pub struct Ui {
     /// What the main region shows.
     pub view: View,
     /// The toast text, if any.
-    #[allow(dead_code, reason = "read by toast overlay")]
     pub toast: Option<String>,
     /// Current time, refreshed every [`CLOCK_TICK_SECS`].
-    #[allow(dead_code, reason = "read by views for relative times")]
     pub now: i64,
     /// The contact card to show in the export dialog, if any.
     #[allow(dead_code, reason = "read by export dialog")]
@@ -376,10 +384,8 @@ pub struct Ui {
     /// brings the sidebar back. Showing or hiding it by hand clears this.
     folded: bool,
     /// The text in the sidebar's search box.
-    #[allow(dead_code, reason = "read by search box")]
     pub search: String,
     /// Set to ask the sidebar's search box to take focus; the box clears it.
-    #[allow(dead_code, reason = "read by search box")]
     pub focus_search: bool,
     /// The message the open chat should scroll to and flash, once.
     #[allow(dead_code, reason = "read by chat view")]
@@ -587,7 +593,6 @@ impl Ui {
     /// and flash it. `rendered` is the node and channel the clicked result
     /// was drawn for; if the radio or the slot's channel has changed since,
     /// nothing opens and the user is told.
-    #[allow(dead_code, reason = "used by search results view")]
     pub(crate) fn open_message(&mut self, rendered: &ChatTarget, id: i64, cx: &mut Context<Ui>) {
         let live = ChatTarget::of(&self.store, self.node.clone(), rendered.thread.clone());
         let connected = connected_node(&self.session.state());
@@ -627,7 +632,6 @@ impl Ui {
     }
 
     /// Sets when `thread` raises a notification, on the current node.
-    #[allow(dead_code, reason = "used by sidebar row menu")]
     pub fn set_notify(&mut self, thread: &ThreadId, mode: NotifyMode, cx: &mut Context<Ui>) {
         let Some(node) = self.node.clone() else {
             return;
@@ -694,7 +698,6 @@ impl Ui {
     /// Takes new text for the search box. From [`MIN_SEARCH_CHARS`] on the
     /// main region shows the results, remembering the view they replace;
     /// shorter text brings that view back.
-    #[allow(dead_code, reason = "used by sidebar search box")]
     pub fn set_search(&mut self, text: String, cx: &mut Context<Ui>) {
         let active = text.trim().chars().count() >= MIN_SEARCH_CHARS;
         let current = self.view.clone();
@@ -734,7 +737,6 @@ impl Ui {
     }
 
     /// Updates the sidebar width during a divider drag without saving it.
-    #[allow(dead_code, reason = "used by sidebar resizable pane")]
     pub fn drag_to(&mut self, width: u32, cx: &mut Context<Ui>) {
         let clamped = clamp_sidebar(width);
 
@@ -747,7 +749,6 @@ impl Ui {
 
     /// Ends a divider drag and saves the new width when it changed. UI-test
     /// mode keeps it in memory only.
-    #[allow(dead_code, reason = "used by sidebar resizable pane")]
     pub fn end_drag(&mut self, width: u32, cx: &mut Context<Ui>) {
         let clamped = clamp_sidebar(width);
         let changed = self.sidebar_width != clamped;
@@ -776,7 +777,6 @@ impl Ui {
 
     /// The node id of the connected radio, `None` unless the session is
     /// connected. Reads the state at call time.
-    #[allow(dead_code, reason = "used by confirmation dialogs and views")]
     pub fn connected_node(&self) -> Option<String> {
         connected_node(&self.state)
     }
@@ -784,7 +784,6 @@ impl Ui {
     /// Sends `cmd` so that the session runs it only while it is still
     /// connected to `node` and `guard` holds. The check happens in the
     /// session, so it covers state changes this UI has not consumed yet.
-    #[allow(dead_code, reason = "used by views and confirmation dialogs")]
     pub fn send_guarded(&self, node: &str, guard: Guard, cmd: Command) {
         self.session.send(Command::Guarded {
             node: node.to_string(),
@@ -810,7 +809,6 @@ impl Ui {
     }
 
     /// Marks `thread` read.
-    #[allow(dead_code, reason = "used by sidebar row menu and chat view")]
     pub fn mark_read(&mut self, thread: &ThreadId, cx: &mut Context<Ui>) {
         if let Some(node) = self.node.clone() {
             self.mark_read_on(&node, thread, cx);
@@ -828,7 +826,6 @@ impl Ui {
 
     /// Marks `thread` unread. When it is the open thread the selection is
     /// cleared, or the open-thread rules would mark it read again.
-    #[allow(dead_code, reason = "used by sidebar row menu")]
     pub fn mark_unread(&mut self, thread: &ThreadId, cx: &mut Context<Ui>) {
         let Some(node) = self.node.clone() else {
             return;
@@ -848,7 +845,6 @@ impl Ui {
 
     /// Takes direct conversation `thread` off the sidebar until its next
     /// message. When it is the open thread the selection is cleared.
-    #[allow(dead_code, reason = "used by sidebar row menu")]
     pub fn archive(&mut self, thread: &ThreadId, cx: &mut Context<Ui>) {
         let Some(node) = self.node.clone() else {
             return;
@@ -867,7 +863,6 @@ impl Ui {
     }
 
     /// Puts archived direct conversation `thread` back on the sidebar.
-    #[allow(dead_code, reason = "used by sidebar row menu")]
     pub fn unarchive(&mut self, thread: &ThreadId, cx: &mut Context<Ui>) {
         let Some(node) = self.node.clone() else {
             return;
@@ -881,7 +876,6 @@ impl Ui {
     }
 
     /// Marks every conversation read.
-    #[allow(dead_code, reason = "used by sidebar")]
     pub fn mark_all_read(&mut self, cx: &mut Context<Ui>) {
         let Some(node) = self.node.clone() else {
             return;
@@ -895,12 +889,22 @@ impl Ui {
     }
 }
 
-/// Root view of the Hedgerow window: owns [`Ui`], manages theme updates, the
-/// notifier, clock ticks, window bounds and title, the exit hook, root focus,
-/// and the main pane.
+/// Root view of the Hedgerow window: owns [`Ui`], the sidebar, resizable
+/// panes, the focus net, theme updates, the notifier, clock ticks, window
+/// bounds and title, the exit hook, and the main pane.
 pub struct Shell {
     /// Central application state shared with every view.
     ui: Entity<Ui>,
+    /// Left sidebar view entity.
+    sidebar: Entity<Sidebar>,
+    /// Resizable split state shared with `h_resizable`.
+    resizable: Entity<ResizableState>,
+    /// Whether `resizable.is_resizing()` was true on the last notification.
+    was_resizing: bool,
+    /// Open input layers tracked by paint priority for the focus net.
+    layers: LayerStack,
+    /// Scroll handle for the search results list.
+    search_scroll: ScrollHandle,
     /// Active Omarchy theme, if one is present on disk.
     theme: Option<Theme>,
     /// Root keyboard focus handle.
@@ -945,6 +949,12 @@ impl Shell {
             ui.run_updates(cx);
         });
 
+        let focus_handle = cx.focus_handle();
+        let layers = LayerStack::default();
+        let resizable = cx.new(|_| ResizableState::default());
+        let sidebar =
+            cx.new(|cx| Sidebar::new(ui.clone(), layers.clone(), focus_handle.clone(), window, cx));
+
         let observe_ui = cx.observe_in(&ui, window, |_, ui, window, cx| {
             if ui.read(cx).raise_window {
                 ui.update(cx, |ui, _| {
@@ -954,6 +964,24 @@ impl Shell {
             }
 
             cx.notify();
+        });
+        let observe_resizable = cx.observe(&resizable, |this, resizable, cx| {
+            let state = resizable.read(cx);
+            let resizing = state.is_resizing();
+
+            if resizing && let Some(&w) = state.sizes().first() {
+                let width = w.as_f32().round().max(0.0) as u32;
+
+                this.ui.update(cx, |ui, cx| ui.drag_to(width, cx));
+            }
+
+            if resizing != this.was_resizing {
+                this.was_resizing = resizing;
+                cx.notify();
+            }
+        });
+        let observe_focus_lost = cx.on_focus_lost(window, |this, window, cx| {
+            this.layers.apply_net(&this.focus_handle, window, cx);
         });
         let observe_appearance = cx.observe_window_appearance(window, |this, window, cx| {
             if this.theme.is_some() {
@@ -1057,12 +1085,15 @@ impl Shell {
             }));
         }
 
-        let focus_handle = cx.focus_handle();
-
         window.focus(&focus_handle, cx);
 
         Shell {
             ui,
+            sidebar,
+            resizable,
+            was_resizing: false,
+            layers,
+            search_scroll: ScrollHandle::new(),
             theme: initial_theme,
             focus_handle,
             last_title: String::new(),
@@ -1070,6 +1101,8 @@ impl Shell {
             logged_first_frame: false,
             _subscriptions: vec![
                 observe_ui,
+                observe_resizable,
+                observe_focus_lost,
                 observe_appearance,
                 observe_activation,
                 observe_bounds,
@@ -1093,7 +1126,9 @@ impl Render for Shell {
             tracing::info!("first frame");
         }
 
-        let (view, node, opened_is_none, unread) = {
+        self.layers.clear();
+
+        let (view, node, opened_is_none, unread, sidebar_open, sidebar_width) = {
             let ui = self.ui.read(cx);
             let unread = ui.node.as_deref().map_or(0, |node| {
                 ui.store.unread_total(node).unwrap_or_else(|e| {
@@ -1107,6 +1142,8 @@ impl Render for Shell {
                 ui.node.clone(),
                 ui.opened.is_none(),
                 unread,
+                ui.sidebar_open,
+                ui.sidebar_width,
             )
         };
         let title = window_title(unread);
@@ -1135,8 +1172,114 @@ impl Render for Shell {
             });
         }
 
-        let show_placeholder = matches!(view, View::None);
+        let layers_net = self.layers.clone();
+        let root_focus = self.focus_handle.clone();
+
+        window.defer(cx, move |window, cx| {
+            layers_net.apply_net(&root_focus, window, cx);
+        });
+
+        let resizing = self.resizable.read(cx).is_resizing();
         let theme = cx.theme();
+        let bg = theme.background;
+        let fg = theme.foreground;
+        let muted = theme.muted_foreground;
+        let border = theme.border;
+        let sidebar_bg = theme.sidebar;
+        let show_sidebar_title = format!("Show sidebar ({})", format::chord("B"));
+        let ui_expand = self.ui.clone();
+        let ui_resize = self.ui.clone();
+        let shell_entity = cx.entity().clone();
+        let main_content = match &view {
+            View::None => div()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(muted)
+                .child(views::text("Select a conversation"))
+                .into_any_element(),
+            View::Search(query) => {
+                views::search::render(&self.ui, query, &self.search_scroll, cx).into_any_element()
+            }
+            View::Contacts | View::Thread(_) | View::Settings(_) => {
+                div().flex_1().min_w_0().min_h_0().into_any_element()
+            }
+        };
+        let main_pane = div()
+            .id("main")
+            .test_support()
+            .key_context("Main")
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .when(!sidebar_open, |d| {
+                d.child(
+                    div()
+                        .id("main-bar")
+                        .test_support()
+                        .flex_none()
+                        .h(views::BAR_H)
+                        .px(px(8.))
+                        .flex()
+                        .items_center()
+                        .border_b_1()
+                        .border_color(border)
+                        .child(
+                            Button::new("show-sidebar")
+                                .ghost()
+                                .small()
+                                .icon(IconName::PanelLeftOpen)
+                                .accessibility_label(show_sidebar_title.clone())
+                                .tooltip(show_sidebar_title)
+                                .on_click(move |_, _, cx| {
+                                    ui_expand.update(cx, |ui, cx| ui.toggle_sidebar(cx));
+                                }),
+                        ),
+                )
+            })
+            .child(main_content);
+        let panes = h_resizable("panes")
+            .with_state(&self.resizable)
+            .on_resize(move |state, _, cx| {
+                let sizes = state.read(cx).sizes().clone();
+
+                if let Some(&w) = sizes.first() {
+                    let width = w.as_f32().round().max(0.0) as u32;
+
+                    ui_resize.update(cx, |ui, cx| {
+                        if ui.sidebar_open {
+                            ui.end_drag(width, cx);
+                        }
+                    });
+                }
+
+                shell_entity.update(cx, |this, cx| {
+                    this.was_resizing = false;
+                    cx.notify();
+                });
+            })
+            .child(
+                resizable_panel()
+                    .visible(sidebar_open)
+                    .size(px(sidebar_width as f32))
+                    .size_range(px(SIDEBAR_MIN as f32)..px(SIDEBAR_MAX as f32))
+                    .fixed()
+                    .child(
+                        div()
+                            .id("sidebar")
+                            .test_support()
+                            .size_full()
+                            .bg(sidebar_bg)
+                            .child(self.sidebar.clone()),
+                    ),
+            )
+            .child(resizable_panel().child(main_pane));
+        let toast = views::toast::render(&self.ui, cx);
 
         div()
             .id("shell")
@@ -1155,28 +1298,24 @@ impl Render for Shell {
                 this.ui
                     .update(cx, |ui, cx| ui.run_shortcut(Shortcut::OpenSettings, cx));
             }))
+            .relative()
             .size_full()
             .flex()
             .flex_col()
-            .bg(theme.background)
-            .text_color(theme.foreground)
+            .bg(bg)
+            .text_color(fg)
             .text_size(views::TEXT_BODY)
-            .child(
-                div()
-                    .id("main")
-                    .test_support()
-                    .key_context("Main")
-                    .flex_1()
-                    .min_w_0()
-                    .min_h_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_color(theme.muted_foreground)
-                    .when(show_placeholder, |this| {
-                        this.child(views::text("Select a conversation"))
-                    }),
-            )
+            .when(resizing, |d| {
+                d.child(
+                    div()
+                        .id("sidebar-resizing")
+                        .test_support()
+                        .absolute()
+                        .size_0(),
+                )
+            })
+            .child(div().flex_1().min_w_0().min_h_0().w_full().child(panes))
+            .when_some(toast, |d, t| d.child(t))
     }
 }
 
@@ -1388,7 +1527,7 @@ mod tests {
         fn should_bind_the_three_chords() {
             let bindings = super::super::key_bindings();
 
-            assert_eq!(bindings.len(), 3);
+            assert_eq!(bindings.len(), 4);
 
             let os = host_os();
             let toggle_pred = Rc::new(
@@ -1397,6 +1536,8 @@ mod tests {
             let global_pred = Rc::new(
                 KeyBindingContextPredicate::parse("(Shell || (Shell > Input)) && !Modal").unwrap(),
             );
+            let close_pred =
+                Rc::new(KeyBindingContextPredicate::parse("Shell || (Shell > Input)").unwrap());
 
             assert_eq!(bindings[0].keystrokes().len(), 1);
             assert_eq!(
@@ -1421,6 +1562,14 @@ mod tests {
             );
             assert!(bindings[2].action().as_any().is::<OpenSettings>());
             assert_eq!(bindings[2].predicate(), Some(Rc::clone(&global_pred)));
+
+            assert_eq!(bindings[3].keystrokes().len(), 1);
+            assert_eq!(
+                bindings[3].keystrokes()[0].inner(),
+                &Keystroke::parse_with_os("escape", os).unwrap()
+            );
+            assert!(bindings[3].action().as_any().is::<Close>());
+            assert_eq!(bindings[3].predicate(), Some(Rc::clone(&close_pred)));
 
             // Verify predicate depth matching across Shell, Main, Input, and Modal.
             assert!(toggle_pred.depth_of(&contexts(&["Shell"])).is_some());
@@ -1454,6 +1603,14 @@ mod tests {
                 global_pred
                     .depth_of(&contexts(&["Shell", "Modal", "Input"]))
                     .is_none()
+            );
+
+            assert_eq!(close_pred.depth_of(&contexts(&["Shell"])), Some(1));
+            assert_eq!(close_pred.depth_of(&contexts(&["Shell", "Input"])), Some(2));
+            assert_eq!(close_pred.depth_of(&contexts(&["Shell", "Modal"])), Some(1));
+            assert_eq!(
+                close_pred.depth_of(&contexts(&["Shell", "Modal", "Input"])),
+                Some(3)
             );
         }
     }
