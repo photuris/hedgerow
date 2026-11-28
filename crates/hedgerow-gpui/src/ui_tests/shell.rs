@@ -1327,3 +1327,110 @@ fn notification_click_for_a_replaced_channel_is_ignored(cx: &mut TestAppContext)
 
     assert_eq!(cx.update(|cx| f.ui.read(cx).view.clone()), View::Contacts);
 }
+
+#[gpui_kit::test]
+fn enter_on_a_focused_cancel_still_confirms(cx: &mut TestAppContext) {
+    use std::{cell::Cell, rc::Rc};
+
+    use gpui_kit::{
+        Context, Entity, FocusHandle, InteractiveElement as _, IntoElement, ParentElement as _,
+        Render, Window, div,
+    };
+
+    use crate::app::Ui;
+
+    struct Probe {
+        ui: Entity<Ui>,
+        focus: FocusHandle,
+        yes: Rc<Cell<u32>>,
+        no: Rc<Cell<u32>>,
+    }
+
+    impl Render for Probe {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let yes = self.yes.clone();
+            let no = self.no.clone();
+
+            div().key_context("Shell").child(views::confirm::confirm(
+                views::confirm::ConfirmProps {
+                    scope_id: "layer-settings".into(),
+                    priority: 2,
+                    title: "Confirm".into(),
+                    lines: vec!["A change".into()],
+                    confirm_label: "Apply".into(),
+                    needs_connection: true,
+                },
+                &self.ui,
+                &self.focus,
+                move |_, _| yes.set(yes.get() + 1),
+                move |_, _| no.set(no.get() + 1),
+                cx,
+            ))
+        }
+    }
+
+    let f = setup("contacts", cx);
+    let yes = Rc::new(Cell::new(0));
+    let no = Rc::new(Cell::new(0));
+    let (w, _) = super::open_test_window(cx, |window, cx| {
+        cx.new(|cx| {
+            let focus = cx.focus_handle();
+
+            window.focus(&focus, cx);
+
+            Probe {
+                ui: f.ui.clone(),
+                focus,
+                yes: yes.clone(),
+                no: no.clone(),
+            }
+        })
+    });
+
+    settle(cx, w);
+    cx.update_window(w, |_, window, cx| {
+        assert_eq!(window.find("dialog").focused(), Some(true));
+        window.press("tab", cx);
+        assert_eq!(window.find("dialog-cancel").focused(), Some(true));
+        window.press("enter", cx);
+    })
+    .unwrap();
+    settle(cx, w);
+
+    assert_eq!(
+        yes.get(),
+        1,
+        "Enter should confirm from a focused child button"
+    );
+    assert_eq!(no.get(), 0);
+}
+
+#[gpui_kit::test]
+fn the_archived_group_resets_when_the_sidebar_reopens(cx: &mut TestAppContext) {
+    let f = setup("contacts", cx);
+
+    open_row_menu(cx, &f, "Alice");
+    click_button(cx, &f, "Archive");
+    click_button(cx, &f, "Show archived (1)");
+    row_titled(cx, &f, "Alice");
+    click_button(cx, &f, &format!("Hide sidebar ({})", format::chord("B")));
+    assert!(sidebar_gone(cx, &f));
+    click_button(cx, &f, &format!("Show sidebar ({})", format::chord("B")));
+    assert!(sidebar_shown(cx, &f));
+    assert!(
+        has_text(cx, f.window, "Show archived (1)"),
+        "reopened sidebar must start with its archived group collapsed; painted {:?}",
+        page(cx, f.window)
+    );
+}
+
+#[gpui_kit::test]
+fn the_config_waits_until_the_drag_ends(cx: &mut TestAppContext) {
+    let f = setup("contacts", cx);
+    let y = drag_divider(cx, &f, 320.0);
+
+    assert_eq!(cx.update(|cx| f.ui.read(cx).sidebar_width), 320);
+    assert_eq!(cx.update(|cx| f.ui.read(cx).config.ui.sidebar_width), 260);
+    raw_up(cx, &f, 320., y);
+    assert_eq!(cx.update(|cx| f.ui.read(cx).config.ui.sidebar_width), 320);
+}

@@ -189,14 +189,15 @@ pub fn confirm(
                     confirm_label,
                 )),
         );
-    let card = modal_card(title, focus_handle, Rc::clone(&on_cancel), body, cx).on_key_down(
+    let card = modal_card(title, focus_handle, Rc::clone(&on_cancel), body, cx).capture_key_down(
         move |evt, window, cx| {
             if !offline
-                && card_focus.is_focused(window)
+                && card_focus.contains_focused(window, cx)
                 && evt.keystroke.key == "enter"
                 && !evt.keystroke.modifiers.modified()
             {
                 cx.stop_propagation();
+                window.prevent_default();
                 confirm_key(window, cx);
             }
         },

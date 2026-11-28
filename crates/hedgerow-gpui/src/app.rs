@@ -895,8 +895,9 @@ impl Ui {
 pub struct Shell {
     /// Central application state shared with every view.
     ui: Entity<Ui>,
-    /// Left sidebar view entity.
-    sidebar: Entity<Sidebar>,
+    /// Left sidebar view entity, mounted while the sidebar is open and dropped
+    /// when it closes so local state starts fresh on reopen.
+    sidebar: Option<Entity<Sidebar>>,
     /// Resizable split state shared with `h_resizable`.
     resizable: Entity<ResizableState>,
     /// Whether `resizable.is_resizing()` was true on the last notification.
@@ -952,10 +953,11 @@ impl Shell {
         let focus_handle = cx.focus_handle();
         let layers = LayerStack::default();
         let resizable = cx.new(|_| ResizableState::default());
-        let sidebar =
-            cx.new(|cx| Sidebar::new(ui.clone(), layers.clone(), focus_handle.clone(), window, cx));
+        let sidebar = ui.read(cx).sidebar_open.then(|| {
+            cx.new(|cx| Sidebar::new(ui.clone(), layers.clone(), focus_handle.clone(), window, cx))
+        });
 
-        let observe_ui = cx.observe_in(&ui, window, |_, ui, window, cx| {
+        let observe_ui = cx.observe_in(&ui, window, |this, ui, window, cx| {
             if ui.read(cx).raise_window {
                 ui.update(cx, |ui, _| {
                     ui.raise_window = false;
@@ -963,6 +965,7 @@ impl Shell {
                 window.activate_window();
             }
 
+            this.sync_sidebar(window, cx);
             cx.notify();
         });
         let observe_resizable = cx.observe(&resizable, |this, resizable, cx| {
@@ -1112,6 +1115,26 @@ impl Shell {
         }
     }
 
+    /// Keeps `self.sidebar` mounted while the sidebar is open and drops it when
+    /// closed so local state starts fresh on reopen.
+    fn sync_sidebar(&mut self, window: &mut Window, cx: &mut Context<Shell>) {
+        if self.ui.read(cx).sidebar_open {
+            if self.sidebar.is_none() {
+                self.sidebar = Some(cx.new(|cx| {
+                    Sidebar::new(
+                        self.ui.clone(),
+                        self.layers.clone(),
+                        self.focus_handle.clone(),
+                        window,
+                        cx,
+                    )
+                }));
+            }
+        } else {
+            self.sidebar = None;
+        }
+    }
+
     /// Returns a handle to the shell's [`Ui`] state entity.
     #[cfg(test)]
     pub fn ui(&self) -> &Entity<Ui> {
@@ -1127,6 +1150,7 @@ impl Render for Shell {
         }
 
         self.layers.clear();
+        self.sync_sidebar(window, cx);
 
         let (view, node, opened_is_none, unread, sidebar_open, sidebar_width) = {
             let ui = self.ui.read(cx);
@@ -1275,7 +1299,7 @@ impl Render for Shell {
                             .test_support()
                             .size_full()
                             .bg(sidebar_bg)
-                            .child(self.sidebar.clone()),
+                            .when_some(self.sidebar.clone(), |d, sidebar| d.child(sidebar)),
                     ),
             )
             .child(resizable_panel().child(main_pane));

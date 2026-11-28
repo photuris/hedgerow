@@ -77,20 +77,12 @@ impl Sidebar {
                 .default_value(initial_search.clone())
         });
         let observe_ui = cx.observe_in(&ui, window, |this, ui, window, cx| {
-            let (search, sidebar_open) = {
-                let state = ui.read(cx);
-
-                (state.search.clone(), state.sidebar_open)
-            };
+            let search = ui.read(cx).search.clone();
 
             if search != this.last_search {
                 this.last_search = search.clone();
                 this.search_sync
                     .set_value(&this.search_input, search, window, cx);
-            }
-
-            if !sidebar_open && this.menu.is_some() {
-                this.close_menu(window, cx);
             }
 
             cx.notify();
@@ -817,6 +809,14 @@ fn menu_button(id: impl Into<ElementId>, label: impl Into<SharedString>, bold: b
 /// A 1 px horizontal divider between context-menu groups.
 fn menu_sep(border: gpui_kit::Hsla) -> AnyElement {
     div().h(px(1.)).my(px(4.)).bg(border).into_any_element()
+}
+
+impl Drop for Sidebar {
+    fn drop(&mut self) {
+        if let Some(handle) = self.menu_focus.take() {
+            self.layers.remove(&handle);
+        }
+    }
 }
 
 impl Render for Sidebar {
