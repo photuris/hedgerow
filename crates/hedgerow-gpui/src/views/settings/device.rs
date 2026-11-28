@@ -591,33 +591,13 @@ impl DeviceView {
             |_, _| Ownership::Current,
             |_, _, _, cx| cx.notify(),
         );
-        let blur_name = cx.subscribe_in(
-            &name_input,
-            window,
-            |this, _, event: &InputEvent, window, cx| {
+        let blur_subscriptions = [&name_input, &power_input, &freq_input].map(|input| {
+            cx.subscribe_in(input, window, |this, _, event: &InputEvent, window, cx| {
                 if matches!(event, InputEvent::Blur) {
                     this.reconcile_unfocused_skipped(window, cx);
                 }
-            },
-        );
-        let blur_power = cx.subscribe_in(
-            &power_input,
-            window,
-            |this, _, event: &InputEvent, window, cx| {
-                if matches!(event, InputEvent::Blur) {
-                    this.reconcile_unfocused_skipped(window, cx);
-                }
-            },
-        );
-        let blur_freq = cx.subscribe_in(
-            &freq_input,
-            window,
-            |this, _, event: &InputEvent, window, cx| {
-                if matches!(event, InputEvent::Blur) {
-                    this.reconcile_unfocused_skipped(window, cx);
-                }
-            },
-        );
+            })
+        });
 
         let sub_bw = cx.subscribe_in(
             &bw_select,
@@ -669,10 +649,9 @@ impl DeviceView {
         );
         let observe_ui = cx.observe(&ui, |_, _, cx| cx.notify());
 
-        let mut subscriptions = vec![
-            observe_ui, sub_bw, sub_sf, sub_cr, sub_loc, blur_name, blur_power, blur_freq,
-        ];
+        let mut subscriptions = vec![observe_ui, sub_bw, sub_sf, sub_cr, sub_loc];
 
+        subscriptions.extend(blur_subscriptions);
         subscriptions.extend(name_subs);
         subscriptions.extend(power_subs);
         subscriptions.extend(freq_subs);
@@ -1144,16 +1123,22 @@ impl Render for DeviceView {
                     if clean {
                         this.refresh_form_values(latest, window, cx);
                     } else {
-                        if this.skipped.name.as_deref() == Some(latest.name.as_str()) {
+                        let name_matches = |s: &str| s.trim() == latest.name;
+                        let power_matches = |s: &str| s.trim().parse::<u8>() == Ok(latest.tx_power);
+                        let freq_matches = |s: &str| freq_from_mhz(s) == Ok(latest.radio_freq);
+
+                        if this.skipped.name.as_deref().is_some_and(name_matches)
+                            || name_matches(this.name_input.read(cx).value().as_str())
+                        {
                             this.skipped.name = None;
                         }
-                        if this.skipped.power.as_deref()
-                            == Some(latest.tx_power.to_string().as_str())
+                        if this.skipped.power.as_deref().is_some_and(power_matches)
+                            || power_matches(this.power_input.read(cx).value().as_str())
                         {
                             this.skipped.power = None;
                         }
-                        if this.skipped.freq.as_deref()
-                            == Some(freq_to_mhz(latest.radio_freq).as_str())
+                        if this.skipped.freq.as_deref().is_some_and(freq_matches)
+                            || freq_matches(this.freq_input.read(cx).value().as_str())
                         {
                             this.skipped.freq = None;
                         }

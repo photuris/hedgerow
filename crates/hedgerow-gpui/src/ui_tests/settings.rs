@@ -1220,3 +1220,129 @@ fn active_blur_preserves_a_marked_composition(cx: &mut TestAppContext) {
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn a_retained_earlier_opening_cannot_reconcile_the_mounted_form(cx: &mut TestAppContext) {
+    use gpui_kit::Render as _;
+
+    let f = setup_skipped_name(cx);
+    let old = device_view(cx, &f);
+    let (name, settings) = cx.update(|cx| {
+        (
+            old.read(cx).name_input.clone(),
+            f.shell.read(cx).settings.as_ref().unwrap().clone(),
+        )
+    });
+
+    cx.update_window(f.window, |_, w, cx| {
+        w.blur(cx);
+        w.render_frame(cx);
+        assert!(
+            old.read(cx).blur_sync_queued,
+            "the earlier form's callback is queued"
+        );
+        f.ui.update(cx, |ui, cx| {
+            ui.view = View::Settings(SettingsTab::Connection);
+            cx.notify();
+        });
+        settings.update(cx, |s, cx| {
+            let _ = s.render(w, cx);
+        });
+        assert!(settings.read(cx).device.is_none());
+        f.ui.update(cx, |ui, cx| {
+            ui.view = View::Settings(SettingsTab::Device);
+            cx.notify();
+        });
+        settings.update(cx, |s, cx| {
+            let _ = s.render(w, cx);
+        });
+
+        let new = &settings
+            .read(cx)
+            .device
+            .as_ref()
+            .unwrap()
+            .read(cx)
+            .child
+            .as_ref()
+            .unwrap()
+            .1;
+
+        assert_ne!(old.entity_id(), new.entity_id(), "new form really mounted");
+        assert!(
+            old.read(cx).blur_sync_queued,
+            "earlier callback has not been delivered"
+        );
+        assert_eq!(name.read(cx).value().as_str(), "Demo Node");
+        assert!(w.simulate_next_frame(cx) > 0);
+        assert_eq!(
+            name.read(cx).value().as_str(),
+            "Demo Node",
+            "a retained stale form reconciled after a later opening mounted"
+        );
+        w.render_frame(cx);
+        assert_eq!(w.find("dev-name").value(), Some("Fresh name"));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn a_successful_apply_ends_the_old_skip_snapshot(cx: &mut TestAppContext) {
+    use gpui_kit::EntityInputHandler as _;
+
+    let f = setup("settings:device", cx);
+
+    cx.update_window(f.window, |_, w, cx| w.click("dev-name", cx))
+        .unwrap();
+    f.fake.state().device.name = "Fresh name".into();
+    f.fake.state().device.tx_power = 19;
+    f.fake.state().device.radio_freq = 915_125;
+    f.session.send(Command::Refresh);
+    settle(cx, f.window);
+    assert_eq!(device(cx, &f).name, "Fresh name");
+    assert_eq!(value_of(cx, f.window, "dev-name"), "Demo Node");
+
+    let view = device_view(cx, &f);
+    let name = cx.update(|cx| view.read(cx).name_input.clone());
+
+    cx.update_window(f.window, |_, w, cx| {
+        name.update(cx, |s, cx| {
+            s.replace_and_mark_text_in_range(Some(0..9), "Committed name", Some(14..14), w, cx);
+            assert!(s.marked_text_range(w, cx).is_some());
+        });
+    })
+    .unwrap();
+    settle(cx, f.window);
+
+    let apply = button(cx, f.window, "Apply", false);
+
+    click_snapshot(cx, &f, &apply);
+
+    let confirm = button(cx, f.window, "Apply", true);
+
+    click_snapshot(cx, &f, &confirm);
+    assert_eq!(
+        f.fake.state().device.name,
+        "Committed name",
+        "Apply really reached the fake radio"
+    );
+    assert_eq!(
+        device(cx, &f).name,
+        "Committed name",
+        "the successful report reached Ui"
+    );
+    cx.update_window(f.window, |_, w, cx| {
+        w.click("dev-name", cx);
+        name.update(cx, |s, cx| s.unmark_text(w, cx));
+    })
+    .unwrap();
+    settle(cx, f.window);
+    replace_input(cx, &f, "dev-name", "Demo Node");
+    settle(cx, f.window);
+    assert_eq!(value_of(cx, f.window, "dev-name"), "Demo Node");
+    assert_ne!(
+        button(cx, f.window, "Apply", false).disabled(),
+        Some(true),
+        "a pre-Apply skip snapshot hid a new edit after successful Apply"
+    );
+}
