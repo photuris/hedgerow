@@ -193,7 +193,7 @@ pub struct Settings {
     /// selected.
     connection: Option<Entity<Connection>>,
     /// Device tab view entity, mounted while `SettingsTab::Device` is selected.
-    device: Option<Entity<Device>>,
+    pub(crate) device: Option<Entity<Device>>,
     /// Scroll handle for the settings content page.
     scroll: ScrollHandle,
     /// Subscriptions to `ui` and `draft`.

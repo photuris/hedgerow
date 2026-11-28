@@ -3,7 +3,7 @@
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, EntityInputHandler as _, FocusHandle,
     Focusable as _, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Render,
-    Styled as _, Subscription, TestSupportExt as _, Window,
+    Styled as _, Subscription, TestSupportExt as _, WeakEntity, Window,
     component::{
         ActiveTheme as _, Disableable as _, IndexPath, Sizable as _,
         button::{Button, ButtonVariants as _},
@@ -322,7 +322,7 @@ pub struct Device {
     /// Shell root focus handle restored when a confirmation closes.
     shell_focus: FocusHandle,
     /// Mounted device form and the `node_id` it belongs to.
-    child: Option<(String, Entity<DeviceView>)>,
+    pub(crate) child: Option<(String, Entity<DeviceView>)>,
     /// Subscription observing [`Ui`] for node and connection changes.
     _subscription: Subscription,
 }
@@ -337,10 +337,12 @@ impl Device {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Device {
+        let parent = cx.entity().downgrade();
         let child = current_device(ui.read(cx)).map(|info| {
             let node_id = info.node_id.clone();
             let view = cx.new(|cx| {
                 DeviceView::new(
+                    parent.clone(),
                     ui.clone(),
                     layers.clone(),
                     shell_focus.clone(),
@@ -389,9 +391,11 @@ impl Device {
                 self.layers.apply_net(&self.shell_focus, window, cx);
             }
 
+            let parent = cx.entity().downgrade();
             let node_id = info.node_id.clone();
             let view = cx.new(|cx| {
                 DeviceView::new(
+                    parent,
                     self.ui.clone(),
                     self.layers.clone(),
                     self.shell_focus.clone(),
@@ -440,22 +444,16 @@ impl Render for Device {
 /// Text field values retained solely because the field held keyboard focus
 /// when a clean device report refreshed the form.
 #[derive(Default)]
-struct SkippedFields {
+pub(crate) struct SkippedFields {
     /// Displayed `name_input` text when a clean report skipped writing it.
-    name: Option<String>,
+    pub(crate) name: Option<String>,
     /// Displayed `power_input` text when a clean report skipped writing it.
-    power: Option<String>,
+    pub(crate) power: Option<String>,
     /// Displayed `freq_input` text when a clean report skipped writing it.
-    freq: Option<String>,
+    pub(crate) freq: Option<String>,
 }
 
 impl SkippedFields {
-    /// Whether any text field holds a pre-report display value waiting for
-    /// blur catch-up or an explicit revert.
-    fn any(&self) -> bool {
-        self.name.is_some() || self.power.is_some() || self.freq.is_some()
-    }
-
     /// Clears all skipped-field markers.
     fn clear(&mut self) {
         self.name = None;
@@ -465,7 +463,10 @@ impl SkippedFields {
 }
 
 /// The read-only report and the settings form for one radio (`node_id`).
-struct DeviceView {
+pub(crate) struct DeviceView {
+    /// Parent [`Device`] container, checked to confirm this form is still the
+    /// mounted opening before deferred reconciliation runs.
+    parent: WeakEntity<Device>,
     /// Shared application state.
     ui: Entity<Ui>,
     /// Shared layer stack for the focus net.
@@ -476,18 +477,14 @@ struct DeviceView {
     node_id: String,
     /// Latest device snapshot observed for `node_id`.
     info: DeviceInfo,
-    /// Current edited settings (numbers and name mirrored from inputs).
+    /// Current edited non-text settings (selects and checkboxes).
     form: DeviceSettings,
-    /// TX power field text, as typed.
-    power: String,
-    /// Frequency field text in MHz, as typed.
-    freq: String,
     /// Last baseline settings from the radio, used to decide whether the form
-    /// is clean when a fresh report arrives.
+    /// is clean when a fresh report arrives and to reconcile skipped fields.
     base: DeviceSettings,
     /// Displayed field values left untouched solely because they held focus
     /// during a clean report refresh.
-    skipped: SkippedFields,
+    pub(crate) skipped: SkippedFields,
     /// Pending apply confirmation bound to `node_id`.
     pending: Option<Pending<ApplyPlan>>,
     /// Focus handle for the open confirmation dialog, dropped when closed.
@@ -497,19 +494,19 @@ struct DeviceView {
     /// Whether a next-frame device-report sync callback is already queued.
     report_sync_queued: bool,
     /// Whether a next-frame blur catch-up callback is already queued.
-    blur_sync_queued: bool,
+    pub(crate) blur_sync_queued: bool,
     /// Whether a next-frame disconnect-close callback is already queued.
     pending_close_queued: bool,
     /// Device name text field state.
-    name_input: Entity<InputState>,
+    pub(crate) name_input: Entity<InputState>,
     /// Sync handle for programmatic replacements on `name_input`.
     name_sync: ValueSync,
     /// TX power text field state.
-    power_input: Entity<InputState>,
+    pub(crate) power_input: Entity<InputState>,
     /// Sync handle for programmatic replacements on `power_input`.
     power_sync: ValueSync,
     /// Frequency text field state.
-    freq_input: Entity<InputState>,
+    pub(crate) freq_input: Entity<InputState>,
     /// Sync handle for programmatic replacements on `freq_input`.
     freq_sync: ValueSync,
     /// Bandwidth select state.
@@ -529,6 +526,7 @@ struct DeviceView {
 impl DeviceView {
     /// Creates a fresh device form initialized from `info`.
     fn new(
+        parent: WeakEntity<Device>,
         ui: Entity<Ui>,
         layers: LayerStack,
         shell_focus: FocusHandle,
@@ -540,8 +538,8 @@ impl DeviceView {
         let power = start.tx_power.to_string();
         let freq = freq_to_mhz(start.radio_freq);
         let name_input = cx.new(|cx| InputState::new(window, cx).default_value(start.name.clone()));
-        let power_input = cx.new(|cx| InputState::new(window, cx).default_value(power.clone()));
-        let freq_input = cx.new(|cx| InputState::new(window, cx).default_value(freq.clone()));
+        let power_input = cx.new(|cx| InputState::new(window, cx).default_value(power));
+        let freq_input = cx.new(|cx| InputState::new(window, cx).default_value(freq));
 
         let bw_values = bandwidth_values(start.radio_bw);
         let bw_items = bandwidth_options(&bw_values);
@@ -577,49 +575,28 @@ impl DeviceView {
             window,
             cx,
             |_, _| Ownership::Current,
-            |this, value, _, cx| {
-                let cleared = this.skipped.name.take().is_some();
-
-                if this.form.name != value || cleared {
-                    this.form.name = value;
-                    cx.notify();
-                }
-            },
+            |_, _, _, cx| cx.notify(),
         );
         let (power_sync, power_subs) = views::input::observe_value(
             &power_input,
             window,
             cx,
             |_, _| Ownership::Current,
-            |this, value, _, cx| {
-                let cleared = this.skipped.power.take().is_some();
-
-                if this.power != value || cleared {
-                    this.power = value;
-                    cx.notify();
-                }
-            },
+            |_, _, _, cx| cx.notify(),
         );
         let (freq_sync, freq_subs) = views::input::observe_value(
             &freq_input,
             window,
             cx,
             |_, _| Ownership::Current,
-            |this, value, _, cx| {
-                let cleared = this.skipped.freq.take().is_some();
-
-                if this.freq != value || cleared {
-                    this.freq = value;
-                    cx.notify();
-                }
-            },
+            |_, _, _, cx| cx.notify(),
         );
         let blur_name = cx.subscribe_in(
             &name_input,
             window,
             |this, _, event: &InputEvent, window, cx| {
                 if matches!(event, InputEvent::Blur) {
-                    this.reconcile_name_on_blur(window, cx);
+                    this.reconcile_unfocused_skipped(window, cx);
                 }
             },
         );
@@ -628,7 +605,7 @@ impl DeviceView {
             window,
             |this, _, event: &InputEvent, window, cx| {
                 if matches!(event, InputEvent::Blur) {
-                    this.reconcile_power_on_blur(window, cx);
+                    this.reconcile_unfocused_skipped(window, cx);
                 }
             },
         );
@@ -637,7 +614,7 @@ impl DeviceView {
             window,
             |this, _, event: &InputEvent, window, cx| {
                 if matches!(event, InputEvent::Blur) {
-                    this.reconcile_freq_on_blur(window, cx);
+                    this.reconcile_unfocused_skipped(window, cx);
                 }
             },
         );
@@ -701,14 +678,13 @@ impl DeviceView {
         subscriptions.extend(freq_subs);
 
         DeviceView {
+            parent,
             ui,
             layers,
             shell_focus,
             node_id: info.node_id.clone(),
             info,
             form: start.clone(),
-            power,
-            freq,
             base: start,
             skipped: SkippedFields::default(),
             pending: None,
@@ -798,8 +774,6 @@ impl DeviceView {
             select.set_selected_value(&target.adv_loc_policy, window, cx);
         });
 
-        self.power = power;
-        self.freq = freq;
         self.form = target;
     }
 
@@ -837,7 +811,7 @@ impl DeviceView {
         } else {
             self.skipped.power = None;
             self.power_sync
-                .set_value(&self.power_input, power.clone(), window, cx);
+                .set_value(&self.power_input, power, window, cx);
         }
 
         if freq_focused {
@@ -846,8 +820,7 @@ impl DeviceView {
             self.skipped.freq = (live != freq).then_some(live);
         } else {
             self.skipped.freq = None;
-            self.freq_sync
-                .set_value(&self.freq_input, freq.clone(), window, cx);
+            self.freq_sync.set_value(&self.freq_input, freq, window, cx);
         }
 
         let next_bw_values = bandwidth_values(target.radio_bw);
@@ -873,14 +846,24 @@ impl DeviceView {
             select.set_selected_value(&target.adv_loc_policy, window, cx);
         });
 
-        self.power = power;
-        self.freq = freq;
         self.form = target;
     }
 
-    /// Returns a text field's effective value when checking whether the form is
-    /// clean: an untouched display value retained solely because of focus counts
-    /// as `baseline`, while edited or IME-composing text returns its live value.
+    /// Whether this form is still the mounted [`DeviceView`] in its parent
+    /// [`Device`] container.
+    fn is_mounted_form(&self, cx: &Context<Self>) -> bool {
+        self.parent.upgrade().is_some_and(|parent| {
+            parent
+                .read(cx)
+                .child
+                .as_ref()
+                .is_some_and(|(_, child)| child.entity_id() == cx.entity_id())
+        })
+    }
+
+    /// Returns a text field's effective value against `baseline`: an untouched
+    /// display value retained solely because of focus counts as `baseline` when
+    /// no IME composition is active; otherwise returns the field's live value.
     fn effective_field_value(
         skipped: &Option<String>,
         input: &Entity<InputState>,
@@ -900,81 +883,77 @@ impl DeviceView {
         }
     }
 
-    /// Reconciles one skipped text field on blur or before applying. If the
-    /// field still holds the exact untouched display value retained at skip
-    /// time and has no active IME composition, writes `latest` through `sync`
-    /// without echoing an edit. Otherwise preserves the live text in `draft`.
+    /// Computes the form's effective [`DeviceSettings`] against `baseline`,
+    /// reading live effective values for the three text inputs and combining
+    /// them with the selects and checkboxes in `self.form`.
+    fn effective_wanted(
+        &self,
+        baseline: &DeviceSettings,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Result<DeviceSettings, String> {
+        let name = Self::effective_field_value(
+            &self.skipped.name,
+            &self.name_input,
+            baseline.name.clone(),
+            window,
+            cx,
+        );
+        let power = Self::effective_field_value(
+            &self.skipped.power,
+            &self.power_input,
+            baseline.tx_power.to_string(),
+            window,
+            cx,
+        );
+        let freq = Self::effective_field_value(
+            &self.skipped.freq,
+            &self.freq_input,
+            freq_to_mhz(baseline.radio_freq),
+            window,
+            cx,
+        );
+        let form = DeviceSettings {
+            name,
+            ..self.form.clone()
+        };
+
+        form_settings(&form, &power, &freq)
+    }
+
+    /// Reconciles one marked skipped field if it does not have focus now and
+    /// is not composing IME text. When its live text still equals the marker,
+    /// writes `latest` through `sync` and clears the marker; otherwise clears
+    /// the marker and leaves the edited text intact.
     fn reconcile_skipped_field(
         skipped: &mut Option<String>,
         input: &Entity<InputState>,
         sync: &ValueSync,
-        draft: &mut String,
         latest: String,
         window: &mut Window,
         cx: &mut App,
     ) -> bool {
-        let Some(kept) = skipped.take() else {
+        if skipped.is_none() || input.focus_handle(cx).is_focused(window) {
             return false;
-        };
+        }
 
-        let live = input.read(cx).value().to_string();
         let composing = input.update(cx, |state, cx| {
             state.marked_text_range(window, cx).is_some()
         });
 
-        if !composing && live == kept {
-            sync.set_value(input, latest.clone(), window, cx);
-            *draft = latest;
-        } else {
-            *draft = live;
+        if composing {
+            return false;
+        }
+
+        let Some(kept) = skipped.take() else {
+            return false;
+        };
+
+        if input.read(cx).value().as_str() == kept {
+            sync.set_value(input, latest, window, cx);
         }
 
         true
-    }
-
-    /// Catches `name_input` up to the latest report when it blurs untouched.
-    fn reconcile_name_on_blur(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if Self::reconcile_skipped_field(
-            &mut self.skipped.name,
-            &self.name_input,
-            &self.name_sync,
-            &mut self.form.name,
-            self.base.name.clone(),
-            window,
-            cx,
-        ) {
-            cx.notify();
-        }
-    }
-
-    /// Catches `power_input` up to the latest report when it blurs untouched.
-    fn reconcile_power_on_blur(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if Self::reconcile_skipped_field(
-            &mut self.skipped.power,
-            &self.power_input,
-            &self.power_sync,
-            &mut self.power,
-            self.base.tx_power.to_string(),
-            window,
-            cx,
-        ) {
-            cx.notify();
-        }
-    }
-
-    /// Catches `freq_input` up to the latest report when it blurs untouched.
-    fn reconcile_freq_on_blur(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if Self::reconcile_skipped_field(
-            &mut self.skipped.freq,
-            &self.freq_input,
-            &self.freq_sync,
-            &mut self.freq,
-            freq_to_mhz(self.base.radio_freq),
-            window,
-            cx,
-        ) {
-            cx.notify();
-        }
     }
 
     /// Whether any skipped text field no longer holds keyboard focus.
@@ -985,45 +964,46 @@ impl DeviceView {
             || (self.skipped.freq.is_some() && !self.freq_input.focus_handle(cx).is_focused(window))
     }
 
-    /// Reconciles every skipped text field that no longer holds keyboard focus.
+    /// Reconciles every marked skipped field that no longer holds keyboard
+    /// focus and is not composing IME text.
+    ///
+    /// Re-checks at delivery time that this form is still the mounted Device
+    /// form, that the settings tab is still Device, and that the UI's current
+    /// connected node matches this form's node.
     fn reconcile_unfocused_skipped(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.is_mounted_form(cx)
+            || !matches!(self.ui.read(cx).view, View::Settings(SettingsTab::Device))
+            || self.ui.read(cx).connected_node().as_deref() != Some(self.node_id.as_str())
+        {
+            return;
+        }
+
         let mut changed = false;
 
-        if !self.name_input.focus_handle(cx).is_focused(window) {
-            changed |= Self::reconcile_skipped_field(
-                &mut self.skipped.name,
-                &self.name_input,
-                &self.name_sync,
-                &mut self.form.name,
-                self.base.name.clone(),
-                window,
-                cx,
-            );
-        }
-
-        if !self.power_input.focus_handle(cx).is_focused(window) {
-            changed |= Self::reconcile_skipped_field(
-                &mut self.skipped.power,
-                &self.power_input,
-                &self.power_sync,
-                &mut self.power,
-                self.base.tx_power.to_string(),
-                window,
-                cx,
-            );
-        }
-
-        if !self.freq_input.focus_handle(cx).is_focused(window) {
-            changed |= Self::reconcile_skipped_field(
-                &mut self.skipped.freq,
-                &self.freq_input,
-                &self.freq_sync,
-                &mut self.freq,
-                freq_to_mhz(self.base.radio_freq),
-                window,
-                cx,
-            );
-        }
+        changed |= Self::reconcile_skipped_field(
+            &mut self.skipped.name,
+            &self.name_input,
+            &self.name_sync,
+            self.base.name.clone(),
+            window,
+            cx,
+        );
+        changed |= Self::reconcile_skipped_field(
+            &mut self.skipped.power,
+            &self.power_input,
+            &self.power_sync,
+            self.base.tx_power.to_string(),
+            window,
+            cx,
+        );
+        changed |= Self::reconcile_skipped_field(
+            &mut self.skipped.freq,
+            &self.freq_input,
+            &self.freq_sync,
+            freq_to_mhz(self.base.radio_freq),
+            window,
+            cx,
+        );
 
         if changed {
             cx.notify();
@@ -1031,49 +1011,17 @@ impl DeviceView {
     }
 
     /// Builds an [`ApplyPlan`] from the live connected device and the current
-    /// field entities, then opens the confirmation layer.
-    fn open_apply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// effective field values, then opens the confirmation layer.
+    pub(crate) fn open_apply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Everything is read now, not at render: the dialog's lines must
         // describe the radio as it is when Apply is clicked.
+        self.reconcile_unfocused_skipped(window, cx);
+
         let ConnState::Connected(device) = self.ui.read(cx).state.clone() else {
             return;
         };
-
         let from = settings_of(&device);
-
-        Self::reconcile_skipped_field(
-            &mut self.skipped.name,
-            &self.name_input,
-            &self.name_sync,
-            &mut self.form.name,
-            from.name.clone(),
-            window,
-            cx,
-        );
-        Self::reconcile_skipped_field(
-            &mut self.skipped.power,
-            &self.power_input,
-            &self.power_sync,
-            &mut self.power,
-            from.tx_power.to_string(),
-            window,
-            cx,
-        );
-        Self::reconcile_skipped_field(
-            &mut self.skipped.freq,
-            &self.freq_input,
-            &self.freq_sync,
-            &mut self.freq,
-            freq_to_mhz(from.radio_freq),
-            window,
-            cx,
-        );
-
-        self.form.name = self.name_input.read(cx).value().to_string();
-        self.power = self.power_input.read(cx).value().to_string();
-        self.freq = self.freq_input.read(cx).value().to_string();
-
-        let Ok(wanted) = form_settings(&self.form, &self.power, &self.freq) else {
+        let Ok(wanted) = self.effective_wanted(&from, window, cx) else {
             return;
         };
         let mut lines = settings_diff(&from, &wanted);
@@ -1107,6 +1055,7 @@ impl DeviceView {
             self.pending_gen += 1;
             self.layers.push(PRIORITY_SETTINGS, handle.clone());
             window.focus(&handle, cx);
+            self.reconcile_unfocused_skipped(window, cx);
             self.pending = Some(pending);
             self.pending_focus = Some(handle);
             cx.notify();
@@ -1160,7 +1109,8 @@ impl Render for DeviceView {
                 let _ = weak.update(cx, |this, cx| {
                     this.report_sync_queued = false;
 
-                    if this.node_id != expected_node
+                    if !this.is_mounted_form(cx)
+                        || this.node_id != expected_node
                         || !matches!(this.ui.read(cx).view, View::Settings(SettingsTab::Device))
                     {
                         return;
@@ -1185,39 +1135,28 @@ impl Render for DeviceView {
                         this.close_pending(window, cx);
                     }
 
-                    let live_name = Self::effective_field_value(
-                        &this.skipped.name,
-                        &this.name_input,
-                        this.base.name.clone(),
-                        window,
-                        cx,
-                    );
-                    let live_power = Self::effective_field_value(
-                        &this.skipped.power,
-                        &this.power_input,
-                        this.base.tx_power.to_string(),
-                        window,
-                        cx,
-                    );
-                    let live_freq = Self::effective_field_value(
-                        &this.skipped.freq,
-                        &this.freq_input,
-                        freq_to_mhz(this.base.radio_freq),
-                        window,
-                        cx,
-                    );
-                    let live_form = DeviceSettings {
-                        name: live_name,
-                        ..this.form.clone()
-                    };
                     let clean =
-                        form_settings(&live_form, &live_power, &live_freq) == Ok(this.base.clone());
+                        this.effective_wanted(&this.base, window, cx) == Ok(this.base.clone());
 
                     this.base = latest.clone();
                     this.info = live;
 
                     if clean {
                         this.refresh_form_values(latest, window, cx);
+                    } else {
+                        if this.skipped.name.as_deref() == Some(latest.name.as_str()) {
+                            this.skipped.name = None;
+                        }
+                        if this.skipped.power.as_deref()
+                            == Some(latest.tx_power.to_string().as_str())
+                        {
+                            this.skipped.power = None;
+                        }
+                        if this.skipped.freq.as_deref()
+                            == Some(freq_to_mhz(latest.radio_freq).as_str())
+                        {
+                            this.skipped.freq = None;
+                        }
                     }
 
                     cx.notify();
@@ -1231,18 +1170,10 @@ impl Render for DeviceView {
             self.blur_sync_queued = true;
 
             let weak = cx.entity().downgrade();
-            let expected_node = self.node_id.clone();
 
             window.on_next_frame(move |window, cx| {
                 let _ = weak.update(cx, |this, cx| {
                     this.blur_sync_queued = false;
-
-                    if this.node_id != expected_node
-                        || !matches!(this.ui.read(cx).view, View::Settings(SettingsTab::Device))
-                    {
-                        return;
-                    }
-
                     this.reconcile_unfocused_skipped(window, cx);
                 });
             });
@@ -1285,14 +1216,14 @@ impl Render for DeviceView {
             Some("Not connected")
         };
         let current = latest;
-        let wanted = form_settings(&self.form, &self.power, &self.freq);
+        let wanted = self.effective_wanted(&current, window, cx);
         let problem = match &wanted {
             Err(e) => Some(e.clone()),
             Ok(w) => w.validate(&info).err().map(problem_text),
         };
         let dirty = wanted.as_ref().map_or(true, |w| *w != current);
         let can_apply = connected && dirty && problem.is_none();
-        let can_revert = dirty || self.skipped.any();
+        let can_revert = dirty;
 
         let battery = info.battery_mv.map_or("Unknown".to_string(), |mv| {
             format!("{mv} mV · {}%", format::battery_percent(mv))

@@ -588,6 +588,13 @@ fn a_device_report_leaves_a_focused_field_alone(cx: &mut TestAppContext) {
         "an unfocused field still refreshes from the report"
     );
 
+    replace_input(cx, &f, "dev-name", "Edited name");
+    assert_eq!(
+        cx.update_window(f.window, |_, window, _| window.find("dev-name").focused())
+            .unwrap(),
+        Some(true)
+    );
+
     let revert = button(cx, f.window, "Revert", false);
 
     click_snapshot(cx, &f, &revert);
@@ -766,4 +773,450 @@ fn a_clean_skipped_field_catches_up_when_it_loses_the_focus(cx: &mut TestAppCont
         "the newly focused skipped field must also catch up on blur"
     );
     assert_eq!(button(cx, f.window, "Apply", false).disabled(), Some(true));
+}
+
+/// Returns the mounted [`crate::views::settings::device::DeviceView`] entity.
+fn device_view(
+    cx: &mut TestAppContext,
+    f: &Fixture,
+) -> gpui_kit::Entity<crate::views::settings::device::DeviceView> {
+    cx.update(|cx| {
+        let settings = f.shell.read(cx).settings.as_ref().unwrap().read(cx);
+
+        settings
+            .device
+            .as_ref()
+            .unwrap()
+            .read(cx)
+            .child
+            .as_ref()
+            .unwrap()
+            .1
+            .clone()
+    })
+}
+
+/// Delivers a same-node device report with updated name, power, and frequency,
+/// then settles the window.
+fn deliver_report(cx: &mut TestAppContext, f: &Fixture, name: &str, power: u8) {
+    let mut report = device(cx, f);
+
+    report.name = name.into();
+    report.tx_power = power;
+    report.radio_freq = 915_125;
+    in_app(cx, f, |ui, cx| {
+        ui.apply_state(ConnState::Connected(report), cx);
+    });
+    settle(cx, f.window);
+}
+
+/// Opens Settings > Device, focuses `dev-name`, and delivers a report so
+/// `dev-name` holds a skipped display value while unfocused fields refresh.
+fn setup_skipped_name(cx: &mut TestAppContext) -> Fixture {
+    let f = setup("settings:device", cx);
+
+    cx.update_window(f.window, |_, w, cx| w.click("dev-name", cx))
+        .unwrap();
+    deliver_report(cx, &f, "Fresh name", 19);
+    assert_eq!(value_of(cx, f.window, "dev-name"), "Demo Node");
+    assert_eq!(value_of(cx, f.window, "dev-power"), "19");
+
+    let view = device_view(cx, &f);
+
+    assert_eq!(
+        cx.update(|cx| view.read(cx).skipped.name.clone()),
+        Some("Demo Node".into())
+    );
+    assert_eq!(button(cx, f.window, "Apply", false).disabled(), Some(true));
+    f
+}
+
+#[gpui_kit::test]
+fn clean_revert_matches_the_original_disabled_state(cx: &mut TestAppContext) {
+    let f = setup("settings:device", cx);
+
+    assert_eq!(button(cx, f.window, "Revert", false).disabled(), Some(true));
+    cx.update_window(f.window, |_, w, cx| w.click("dev-name", cx))
+        .unwrap();
+    deliver_report(cx, &f, "Fresh name", 19);
+    assert_eq!(button(cx, f.window, "Apply", false).disabled(), Some(true));
+    assert_eq!(
+        button(cx, f.window, "Revert", false).disabled(),
+        Some(true),
+        "a clean report must not enable Revert"
+    );
+}
+
+#[gpui_kit::test]
+fn a_truly_clean_form_keeps_revert_disabled(cx: &mut TestAppContext) {
+    let f = setup("settings:device", cx);
+
+    deliver_report(cx, &f, "Fresh name", 19);
+    assert_eq!(value_of(cx, f.window, "dev-name"), "Fresh name");
+    assert_eq!(button(cx, f.window, "Revert", false).disabled(), Some(true));
+    assert_eq!(button(cx, f.window, "Apply", false).disabled(), Some(true));
+}
+
+#[gpui_kit::test]
+fn editing_back_to_the_skipped_display_is_no_net_edit(cx: &mut TestAppContext) {
+    let f = setup_skipped_name(cx);
+
+    replace_input(cx, &f, "dev-name", "Working draft");
+    settle(cx, f.window);
+    assert_ne!(button(cx, f.window, "Apply", false).disabled(), Some(true));
+    replace_input(cx, &f, "dev-name", "Demo Node");
+    settle(cx, f.window);
+    assert_eq!(
+        button(cx, f.window, "Apply", false).disabled(),
+        Some(true),
+        "returning to the exact skipped display must cancel the edit"
+    );
+    cx.update_window(f.window, |_, w, cx| w.click("dev-power", cx))
+        .unwrap();
+    settle(cx, f.window);
+    assert_eq!(value_of(cx, f.window, "dev-name"), "Fresh name");
+}
+
+#[gpui_kit::test]
+fn raw_edit_back_has_the_same_net_effect(cx: &mut TestAppContext) {
+    use gpui_kit::EntityInputHandler as _;
+
+    let f = setup_skipped_name(cx);
+    let view = device_view(cx, &f);
+    let name = cx.update(|cx| view.read(cx).name_input.clone());
+
+    cx.update_window(f.window, |_, w, cx| {
+        name.update(cx, |s, cx| {
+            s.replace_text_in_range(Some(0..9), "Working draft", w, cx);
+            s.replace_text_in_range(Some(0..13), "Demo Node", w, cx);
+        });
+    })
+    .unwrap();
+    settle(cx, f.window);
+    assert_eq!(button(cx, f.window, "Apply", false).disabled(), Some(true));
+    cx.update_window(f.window, |_, w, cx| w.click("dev-power", cx))
+        .unwrap();
+    settle(cx, f.window);
+    assert_eq!(value_of(cx, f.window, "dev-name"), "Fresh name");
+}
+
+#[gpui_kit::test]
+fn a_queued_reconcile_rechecks_current_focus(cx: &mut TestAppContext) {
+    use gpui_kit::Focusable as _;
+
+    for (id, old) in [
+        ("dev-name", "Demo Node"),
+        ("dev-power", "20"),
+        ("dev-freq", "910.525"),
+    ] {
+        let f = setup("settings:device", cx);
+
+        cx.update_window(f.window, |_, w, cx| w.click(id, cx))
+            .unwrap();
+        deliver_report(cx, &f, "Fresh name", 19);
+        assert_eq!(value_of(cx, f.window, id), old);
+
+        let view = device_view(cx, &f);
+        let input = cx.update(|cx| match id {
+            "dev-name" => view.read(cx).name_input.clone(),
+            "dev-power" => view.read(cx).power_input.clone(),
+            _ => view.read(cx).freq_input.clone(),
+        });
+
+        cx.update_window(f.window, |_, w, cx| {
+            w.blur(cx);
+            w.render_frame(cx);
+            assert!(view.read(cx).blur_sync_queued, "the reconcile is queued");
+            w.focus(&input.focus_handle(cx), cx);
+            assert!(w.simulate_next_frame(cx) > 0);
+            assert_eq!(
+                input.read(cx).value().as_str(),
+                old,
+                "queued reconcile wrote refocused {id}"
+            );
+            w.render_frame(cx);
+        })
+        .unwrap();
+        settle(cx, f.window);
+        assert_eq!(value_of(cx, f.window, id), old);
+    }
+}
+
+#[gpui_kit::test]
+fn a_queued_reconcile_preserves_an_unforwarded_edit(cx: &mut TestAppContext) {
+    use gpui_kit::EntityInputHandler as _;
+
+    let f = setup_skipped_name(cx);
+    let view = device_view(cx, &f);
+    let name = cx.update(|cx| view.read(cx).name_input.clone());
+
+    cx.update_window(f.window, |_, w, cx| {
+        w.blur(cx);
+        w.render_frame(cx);
+        assert!(view.read(cx).blur_sync_queued);
+        name.update(cx, |s, cx| {
+            s.replace_text_in_range(Some(0..9), "User draft", w, cx);
+        });
+        assert_eq!(
+            view.read(cx).skipped.name.as_deref(),
+            Some("Demo Node"),
+            "edit observer is still pending"
+        );
+        assert!(w.simulate_next_frame(cx) > 0);
+        assert_eq!(
+            name.read(cx).value().as_str(),
+            "User draft",
+            "queued reconcile replaced a live edit"
+        );
+        w.render_frame(cx);
+    })
+    .unwrap();
+    settle(cx, f.window);
+    assert_eq!(value_of(cx, f.window, "dev-name"), "User draft");
+}
+
+#[gpui_kit::test]
+fn a_queued_reconcile_does_not_write_after_a_node_switch(cx: &mut TestAppContext) {
+    let f = setup_skipped_name(cx);
+    let (old_view, old_name) = cx.update(|cx| {
+        let settings = f.shell.read(cx).settings.as_ref().unwrap().read(cx);
+        let view = &settings
+            .device
+            .as_ref()
+            .unwrap()
+            .read(cx)
+            .child
+            .as_ref()
+            .unwrap()
+            .1;
+
+        (view.downgrade(), view.read(cx).name_input.downgrade())
+    });
+    let mut other = device(cx, &f);
+
+    other.node_id = other_node();
+    other.name = "Radio B".into();
+    cx.update_window(f.window, |_, w, cx| {
+        w.blur(cx);
+        w.render_frame(cx);
+        assert!(old_view.upgrade().unwrap().read(cx).blur_sync_queued);
+        f.ui.update(cx, |ui, cx| {
+            ui.apply_state(ConnState::Connected(other), cx);
+        });
+        assert!(w.simulate_next_frame(cx) > 0);
+        assert_eq!(
+            old_name.upgrade().unwrap().read(cx).value().as_str(),
+            "Demo Node",
+            "queued callback wrote the stale node A field after switching to B"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn an_earlier_opening_cannot_reconcile_the_new_form(cx: &mut TestAppContext) {
+    let f = setup_skipped_name(cx);
+    let old = device_view(cx, &f).downgrade();
+
+    cx.update_window(f.window, |_, w, cx| {
+        w.blur(cx);
+        w.render_frame(cx);
+        assert!(old.upgrade().unwrap().read(cx).blur_sync_queued);
+    })
+    .unwrap();
+    in_app(cx, &f, |ui, cx| {
+        ui.view = View::Settings(SettingsTab::Connection);
+        cx.notify();
+    });
+    cx.update_window(f.window, |_, w, cx| w.render_frame(cx))
+        .unwrap();
+    assert_eq!(value_of(cx, f.window, "ble-device"), "");
+    in_app(cx, &f, |ui, cx| {
+        ui.view = View::Settings(SettingsTab::Device);
+        cx.notify();
+    });
+    cx.update_window(f.window, |_, w, cx| w.render_frame(cx))
+        .unwrap();
+
+    let new = device_view(cx, &f);
+
+    assert_ne!(
+        new.entity_id(),
+        old.entity_id(),
+        "a new form opening really mounted"
+    );
+    cx.update_window(f.window, |_, w, cx| {
+        assert!(w.simulate_next_frame(cx) > 0);
+        w.render_frame(cx);
+        assert_eq!(w.find("dev-name").value(), Some("Fresh name"));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn a_marked_composition_is_not_reconciled_on_blur(cx: &mut TestAppContext) {
+    use gpui_kit::{EntityInputHandler as _, Focusable as _};
+
+    let f = setup_skipped_name(cx);
+    let view = device_view(cx, &f);
+    let (name, power) = cx.update(|cx| {
+        (
+            view.read(cx).name_input.clone(),
+            view.read(cx).power_input.clone(),
+        )
+    });
+
+    cx.update_window(f.window, |_, w, cx| {
+        name.update(cx, |s, cx| {
+            s.replace_and_mark_text_in_range(Some(0..9), "Demo Node", Some(9..9), w, cx);
+            assert!(s.marked_text_range(w, cx).is_some());
+        });
+        w.focus(&power.focus_handle(cx), cx);
+        w.render_frame(cx);
+        assert!(w.simulate_next_frame(cx) > 0);
+        w.render_frame(cx);
+        assert_eq!(
+            name.read(cx).value().as_str(),
+            "Demo Node",
+            "blur replaced marked text"
+        );
+        name.update(cx, |s, cx| {
+            assert!(
+                s.marked_text_range(w, cx).is_some(),
+                "blur cleared composition"
+            );
+        });
+    })
+    .unwrap();
+    settle(cx, f.window);
+    assert_eq!(value_of(cx, f.window, "dev-name"), "Demo Node");
+}
+
+#[gpui_kit::test]
+fn open_apply_reconciles_before_computing_its_diff(cx: &mut TestAppContext) {
+    use gpui_kit::EntityInputHandler as _;
+
+    let f = setup_skipped_name(cx);
+    let view = device_view(cx, &f);
+    let power = cx.update(|cx| view.read(cx).power_input.clone());
+
+    cx.update_window(f.window, |_, w, cx| {
+        power.update(cx, |s, cx| {
+            s.replace_text_in_range(Some(0..2), "18", w, cx);
+        });
+        assert!(view.read(cx).skipped.name.is_some());
+        view.update(cx, |s, cx| s.open_apply(w, cx));
+        w.render_frame(cx);
+    })
+    .unwrap();
+    settle(cx, f.window);
+
+    let shown = page(cx, f.window).join("\n");
+
+    assert!(shown.contains("TX power: 19 dBm → 18 dBm"), "{shown}");
+    assert!(
+        !shown.contains("Name: Fresh name → Demo Node"),
+        "Apply used the skipped display instead of the current baseline"
+    );
+    assert_eq!(value_of(cx, f.window, "dev-name"), "Fresh name");
+}
+
+#[gpui_kit::test]
+fn repeated_reports_while_focused_still_refresh_other_fields(cx: &mut TestAppContext) {
+    let f = setup_skipped_name(cx);
+
+    deliver_report(cx, &f, "Newest name", 18);
+    assert_eq!(value_of(cx, f.window, "dev-name"), "Demo Node");
+    assert_eq!(
+        value_of(cx, f.window, "dev-power"),
+        "18",
+        "skipped display must count as the canonical baseline on the next report"
+    );
+    assert_eq!(button(cx, f.window, "Apply", false).disabled(), Some(true));
+    cx.update_window(f.window, |_, w, cx| w.click("dev-power", cx))
+        .unwrap();
+    settle(cx, f.window);
+    assert_eq!(value_of(cx, f.window, "dev-name"), "Newest name");
+}
+
+#[gpui_kit::test]
+fn a_queued_blur_event_rechecks_refocus(cx: &mut TestAppContext) {
+    use gpui_kit::Focusable as _;
+
+    let f = setup_skipped_name(cx);
+
+    cx.update_window(f.window, |_, w, _| w.activate_window())
+        .unwrap();
+    settle(cx, f.window);
+
+    let view = device_view(cx, &f);
+    let (name, power) = cx.update(|cx| {
+        (
+            view.read(cx).name_input.clone(),
+            view.read(cx).power_input.clone(),
+        )
+    });
+
+    cx.update_window(f.window, |_, w, cx| {
+        assert!(
+            w.is_window_active(),
+            "headless window must deliver active focus events"
+        );
+        w.focus(&power.focus_handle(cx), cx);
+        w.render_frame(cx);
+        w.focus(&name.focus_handle(cx), cx);
+        w.render_frame(cx);
+        assert_eq!(
+            name.read(cx).value().as_str(),
+            "Demo Node",
+            "blur event is still queued"
+        );
+    })
+    .unwrap();
+    settle(cx, f.window);
+    assert_eq!(
+        cx.update_window(f.window, |_, w, _| w.find("dev-name").focused())
+            .unwrap(),
+        Some(true)
+    );
+    assert_eq!(
+        value_of(cx, f.window, "dev-name"),
+        "Demo Node",
+        "queued InputEvent::Blur wrote a refocused field"
+    );
+}
+
+#[gpui_kit::test]
+fn active_blur_preserves_a_marked_composition(cx: &mut TestAppContext) {
+    use gpui_kit::{EntityInputHandler as _, Focusable as _};
+
+    let f = setup_skipped_name(cx);
+
+    cx.update_window(f.window, |_, w, _| w.activate_window())
+        .unwrap();
+    settle(cx, f.window);
+
+    let view = device_view(cx, &f);
+    let (name, power) = cx.update(|cx| {
+        (
+            view.read(cx).name_input.clone(),
+            view.read(cx).power_input.clone(),
+        )
+    });
+
+    cx.update_window(f.window, |_, w, cx| {
+        assert!(w.is_window_active());
+        name.update(cx, |s, cx| {
+            s.replace_and_mark_text_in_range(Some(0..9), "Demo Node", Some(9..9), w, cx);
+        });
+        w.focus(&power.focus_handle(cx), cx);
+        w.render_frame(cx);
+    })
+    .unwrap();
+    settle(cx, f.window);
+    assert_eq!(value_of(cx, f.window, "dev-name"), "Demo Node");
+    cx.update_window(f.window, |_, w, cx| {
+        name.update(cx, |s, cx| assert!(s.marked_text_range(w, cx).is_some()));
+    })
+    .unwrap();
 }

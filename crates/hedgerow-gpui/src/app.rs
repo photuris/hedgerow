@@ -911,7 +911,7 @@ pub struct Shell {
     chat: Option<(String, Entity<Chat>)>,
     /// Settings view entity, mounted while [`View::Settings`] is active and
     /// dropped when another view replaces it so drafts start fresh on reopen.
-    settings: Option<Entity<Settings>>,
+    pub(crate) settings: Option<Entity<Settings>>,
     /// Contact card export dialog, mounted while [`Ui::exported`] is `Some`.
     export_dialog: Option<Entity<ExportDialog>>,
     /// Resizable split state shared with `h_resizable`.
