@@ -31,6 +31,7 @@ use crate::notifier;
 use crate::theme::{self, Theme, Watcher};
 use crate::views::{
     self,
+    chat::Chat,
     contacts::{Contacts, ExportDialog},
     layers::LayerStack,
     sidebar::Sidebar,
@@ -287,7 +288,6 @@ impl ChatTarget {
 
     /// The key that remounts the chat when the node, the thread, or the
     /// channel in the thread's slot changes.
-    #[allow(dead_code, reason = "used when chat view remounting is wired")]
     pub(crate) fn key(&self) -> String {
         format!(
             "{}:{}:{}:{}",
@@ -301,7 +301,6 @@ impl ChatTarget {
 
 /// Whether the open thread should be marked read again: only when its newest
 /// incoming message id grew and the window has focus.
-#[allow(dead_code, reason = "used by chat view")]
 pub fn should_mark_read(previous: Option<i64>, newest: Option<i64>, focused: bool) -> bool {
     focused && newest > previous
 }
@@ -391,8 +390,9 @@ pub struct Ui {
     pub search: String,
     /// Set to ask the sidebar's search box to take focus; the box clears it.
     pub focus_search: bool,
+    /// Set to ask the open chat's composer to take focus; the composer clears it.
+    pub focus_composer: bool,
     /// The message the open chat should scroll to and flash, once.
-    #[allow(dead_code, reason = "read by chat view")]
     pub reveal: Option<i64>,
     /// Set when a notification click asks the shell to activate the window.
     pub raise_window: bool,
@@ -453,6 +453,7 @@ impl Ui {
             folded: false,
             search: String::new(),
             focus_search: false,
+            focus_composer: false,
             reveal: None,
             raise_window: false,
             toast_seq: 0,
@@ -588,6 +589,7 @@ impl Ui {
         // Forget the last open so clicking the open thread marks it read again.
         self.opened = None;
         self.view = View::Thread(thread);
+        self.focus_composer = true;
         self.reveal = None;
         cx.notify();
     }
@@ -904,6 +906,10 @@ pub struct Shell {
     /// Contacts view entity, mounted while [`View::Contacts`] is active and
     /// dropped when another view replaces it so filters and dialogs start fresh.
     contacts: Option<Entity<Contacts>>,
+    /// Active chat view entity and the [`ChatTarget::key`] it was mounted for,
+    /// remounted whenever the key changes so drafts and local state belong to
+    /// one node and one channel.
+    chat: Option<(String, Entity<Chat>)>,
     /// Contact card export dialog, mounted while [`Ui::exported`] is `Some`.
     export_dialog: Option<Entity<ExportDialog>>,
     /// Resizable split state shared with `h_resizable`.
@@ -967,6 +973,12 @@ impl Shell {
         let contacts = matches!(ui.read(cx).view, View::Contacts).then(|| {
             cx.new(|cx| Contacts::new(ui.clone(), layers.clone(), focus_handle.clone(), window, cx))
         });
+        let chat = Self::chat_target(&ui, cx).map(|target| {
+            let key = target.key();
+            let view = cx.new(|cx| Chat::new(ui.clone(), layers.clone(), target, window, cx));
+
+            (key, view)
+        });
         let export_dialog =
             ui.read(cx).exported.clone().map(|uri| {
                 cx.new(|cx| ExportDialog::new(ui.clone(), layers.clone(), uri, window, cx))
@@ -982,6 +994,7 @@ impl Shell {
 
             this.sync_sidebar(window, cx);
             this.sync_contacts(window, cx);
+            this.sync_chat(window, cx);
             this.sync_export(window, cx);
             cx.notify();
         });
@@ -1111,6 +1124,7 @@ impl Shell {
             ui,
             sidebar,
             contacts,
+            chat,
             export_dialog,
             resizable,
             was_resizing: false,
@@ -1174,6 +1188,38 @@ impl Shell {
         }
     }
 
+    /// Resolves the [`ChatTarget`] for the currently open thread, or `None`
+    /// when the main region does not show a thread.
+    fn chat_target(ui: &Entity<Ui>, cx: &gpui_kit::App) -> Option<ChatTarget> {
+        let ui = ui.read(cx);
+
+        match &ui.view {
+            View::Thread(thread) => {
+                Some(ChatTarget::of(&ui.store, ui.node.clone(), thread.clone()))
+            }
+            _ => None,
+        }
+    }
+
+    /// Keeps `self.chat` mounted for the active [`ChatTarget`] and remounts it
+    /// whenever [`ChatTarget::key`] changes so drafts never cross nodes or
+    /// replaced channel slots.
+    fn sync_chat(&mut self, window: &mut Window, cx: &mut Context<Shell>) {
+        let Some(target) = Self::chat_target(&self.ui, cx) else {
+            self.chat = None;
+
+            return;
+        };
+        let key = target.key();
+
+        if self.chat.as_ref().map(|(k, _)| k.as_str()) != Some(key.as_str()) {
+            let chat =
+                cx.new(|cx| Chat::new(self.ui.clone(), self.layers.clone(), target, window, cx));
+
+            self.chat = Some((key, chat));
+        }
+    }
+
     /// Keeps `self.export_dialog` mounted while [`Ui::exported`] is `Some` and
     /// restores focus via the layer stack when it closes.
     fn sync_export(&mut self, window: &mut Window, cx: &mut Context<Shell>) {
@@ -1194,6 +1240,18 @@ impl Shell {
     pub fn ui(&self) -> &Entity<Ui> {
         &self.ui
     }
+
+    /// Returns the mounted chat composer's [`gpui_kit::component::input::TextareaState`]
+    /// when a thread is open.
+    #[cfg(test)]
+    pub(crate) fn composer_input(
+        &self,
+        cx: &gpui_kit::App,
+    ) -> Option<Entity<gpui_kit::component::input::TextareaState>> {
+        self.chat
+            .as_ref()
+            .map(|(_, chat)| chat.read(cx).composer_input(cx))
+    }
 }
 
 impl Render for Shell {
@@ -1206,6 +1264,7 @@ impl Render for Shell {
         self.layers.clear();
         self.sync_sidebar(window, cx);
         self.sync_contacts(window, cx);
+        self.sync_chat(window, cx);
         self.sync_export(window, cx);
 
         let (view, node, opened_is_none, unread, sidebar_open, sidebar_width) = {
@@ -1288,9 +1347,11 @@ impl Render for Shell {
                 || div().flex_1().min_w_0().min_h_0().into_any_element(),
                 IntoElement::into_any_element,
             ),
-            View::Thread(_) | View::Settings(_) => {
-                div().flex_1().min_w_0().min_h_0().into_any_element()
-            }
+            View::Thread(_) => self.chat.as_ref().map_or_else(
+                || div().flex_1().min_w_0().min_h_0().into_any_element(),
+                |(_, chat)| chat.clone().into_any_element(),
+            ),
+            View::Settings(_) => div().flex_1().min_w_0().min_h_0().into_any_element(),
         };
         let main_pane = div()
             .id("main")

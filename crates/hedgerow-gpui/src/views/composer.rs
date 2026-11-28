@@ -1,0 +1,355 @@
+//! The message box under a conversation.
+
+use gpui_kit::{
+    App, AppContext as _, Context, Entity, EntityInputHandler as _, FontWeight,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, Styled as _, Subscription,
+    TestSupportExt as _, Window,
+    component::{
+        ActiveTheme as _, Disableable as _, Sizable as _,
+        button::{Button, ButtonVariants as _},
+        input::{InputEvent, Textarea, TextareaState},
+    },
+    div,
+    prelude::FluentBuilder as _,
+    px,
+};
+use hedgerow_core::model::{DeviceInfo, ThreadId};
+use hedgerow_core::session::{Command, ConnState, Guard};
+use hedgerow_core::text;
+
+use crate::app::{ChatTarget, Ui};
+use crate::views::{
+    self,
+    input::{Ownership, ValueSync},
+    layers::LayerStack,
+};
+
+/// Maximum outer height of the auto-growing composer textarea, in pixels.
+const COMPOSER_MAX_H: f32 = 140.;
+
+/// Vertical padding plus 1 px top/bottom border of a small kit `Textarea`.
+const TEXTAREA_CHROME_PX: f32 = 6.;
+
+/// What a send from the composer needs to stay true: the node and, for a
+/// channel thread, the secret in its slot, as the chat was opened with them.
+#[derive(Clone, PartialEq)]
+struct Target {
+    /// The thread the text goes to.
+    thread: ThreadId,
+    /// The node the chat belongs to.
+    node: Option<String>,
+    /// The secret the thread's channel slot held when the chat opened.
+    secret: Option<[u8; 16]>,
+}
+
+impl Target {
+    /// What the session must still find when the send runs.
+    fn guard(&self) -> Guard {
+        match self.thread {
+            ThreadId::Channel(idx) => Guard::ChannelSlot {
+                idx,
+                secret: self.secret,
+            },
+            ThreadId::Contact(_) => Guard::Node,
+        }
+    }
+}
+
+/// Returns the connected device's report from `ui`, or `None` unless the UI is
+/// connected.
+fn connected_device(ui: &Ui) -> Option<DeviceInfo> {
+    match &ui.state {
+        ConnState::Connected(device) => Some(device.clone()),
+        _ => None,
+    }
+}
+
+/// Sends the composer's current text to `target`. Reads the textarea entity, the
+/// connection, and the device name now, not what the last render saw: an Enter
+/// can arrive before the render that follows an edit. Does nothing when not
+/// connected, when the text is blank, or when it is too long. The session
+/// refuses the send if the radio or the channel changed meanwhile.
+fn send_current(
+    ui: &Entity<Ui>,
+    target: &Target,
+    input: &Entity<TextareaState>,
+    sync: &ValueSync,
+    window: &mut Window,
+    cx: &mut App,
+) -> bool {
+    let sent = {
+        let ui = ui.read(cx);
+        let (Some(device), Some(node)) = (connected_device(ui), &target.node) else {
+            return false;
+        };
+        let thread = &target.thread;
+        let body = input.read(cx).value().trim().to_string();
+
+        if body.is_empty() || body.len() > text::max_text_bytes(thread, &device.name) {
+            return false;
+        }
+
+        ui.send_guarded(
+            node,
+            target.guard(),
+            Command::SendText {
+                thread: thread.clone(),
+                text: body,
+            },
+        );
+        true
+    };
+
+    if sent {
+        sync.set_textarea_value(input, String::new(), window, cx);
+    }
+
+    sent
+}
+
+/// Multiline input with a byte counter. Enter sends, Shift+Enter inserts a
+/// newline; disabled unless the session is connected. The draft belongs to
+/// `node` and `secret`, so its parent remounts it whenever they change.
+pub struct Composer {
+    /// Shared application state.
+    ui: Entity<Ui>,
+    /// Shared layer stack checked before taking focus.
+    layers: LayerStack,
+    /// Thread, node, and channel secret this composer sends to.
+    target: Target,
+    /// Multi-line kit textarea state owning the draft text.
+    input: Entity<TextareaState>,
+    /// Sync handle keeping programmatic clears from echoing back as edits.
+    input_sync: ValueSync,
+    /// Live copy of the textarea's value for the byte counter and Send state.
+    text: String,
+    /// Last connection state applied to the textarea placeholder.
+    last_connected: bool,
+    /// Subscriptions to `ui` and `input`.
+    _subscriptions: Vec<Subscription>,
+}
+
+impl Composer {
+    /// Creates a fresh composer bound to `target`.
+    pub fn new(
+        ui: Entity<Ui>,
+        layers: LayerStack,
+        target: ChatTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Composer {
+        let connected = connected_device(ui.read(cx)).is_some();
+        let placeholder = if connected {
+            "Message"
+        } else {
+            "Not connected"
+        };
+        let line_height = f32::from(window.rem_size()) * 1.25;
+        let max_rows = ((COMPOSER_MAX_H - TEXTAREA_CHROME_PX) / line_height)
+            .floor()
+            .max(1.0) as usize;
+        let input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(1, max_rows)
+                .soft_wrap(true)
+                .submit_on_enter(true)
+                .placeholder(placeholder)
+        });
+        let (input_sync, value_subs) = views::input::observe_textarea_value(
+            &input,
+            window,
+            cx,
+            |_, _| Ownership::Current,
+            |this, value, _, cx| {
+                this.text = value;
+                cx.notify();
+            },
+        );
+        let sub_enter = cx.subscribe_in(
+            &input,
+            window,
+            |this, input, event: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter {
+                    shift,
+                    secondary: _,
+                } = event
+                {
+                    if *shift {
+                        return;
+                    }
+
+                    let composing = input.update(cx, |state, cx| {
+                        state.marked_text_range(window, cx).is_some()
+                    });
+
+                    if composing {
+                        return;
+                    }
+
+                    this.send(window, cx);
+                }
+            },
+        );
+        let observe_ui = cx.observe_in(&ui, window, |this, ui, window, cx| {
+            let connected = connected_device(ui.read(cx)).is_some();
+
+            if connected != this.last_connected {
+                this.last_connected = connected;
+
+                let placeholder = if connected {
+                    "Message"
+                } else {
+                    "Not connected"
+                };
+
+                this.input.update(cx, |state, cx| {
+                    state.set_placeholder(placeholder, window, cx);
+                });
+            }
+
+            cx.notify();
+        });
+        let mut subscriptions = vec![sub_enter, observe_ui];
+
+        subscriptions.extend(value_subs);
+
+        Composer {
+            ui,
+            layers,
+            target: Target {
+                thread: target.thread,
+                node: target.node,
+                secret: target.secret,
+            },
+            input,
+            input_sync,
+            text: String::new(),
+            last_connected: connected,
+            _subscriptions: subscriptions,
+        }
+    }
+
+    /// Sends the current draft through [`send_current`] and clears the local
+    /// counter mirror when the send is accepted.
+    fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if send_current(
+            &self.ui,
+            &self.target,
+            &self.input,
+            &self.input_sync,
+            window,
+            cx,
+        ) {
+            self.text.clear();
+            cx.notify();
+        }
+    }
+
+    /// Returns the underlying kit [`TextareaState`] entity for raw input and
+    /// IME composition tests.
+    #[cfg(test)]
+    pub(crate) fn input(&self) -> &Entity<TextareaState> {
+        &self.input
+    }
+}
+
+impl Render for Composer {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.ui.read(cx).focus_composer {
+            let ui = self.ui.clone();
+            let input = self.input.clone();
+            let layers = self.layers.clone();
+
+            window.defer(cx, move |window, cx| {
+                let should_focus = ui.update(cx, |ui, _| {
+                    if ui.focus_composer {
+                        ui.focus_composer = false;
+                        connected_device(ui).is_some()
+                    } else {
+                        false
+                    }
+                });
+
+                if should_focus && layers.top().is_none() {
+                    input.update(cx, |state, cx| state.focus(window, cx));
+                }
+            });
+        }
+
+        let (connected, device_name) = match connected_device(self.ui.read(cx)) {
+            Some(device) => (true, device.name),
+            None => (false, String::new()),
+        };
+        let max = text::max_text_bytes(&self.target.thread, &device_name);
+        let body = self.text.trim();
+        let used = body.len();
+        let over = used > max;
+        let can_send = connected && !body.is_empty() && !over;
+        let placeholder = if connected {
+            "Message"
+        } else {
+            "Not connected"
+        };
+        let theme = cx.theme();
+        let border = theme.border;
+        let muted = theme.muted_foreground;
+        let danger = theme.danger;
+
+        div()
+            .id("composer-box")
+            .test_support()
+            .flex_none()
+            .border_t_1()
+            .border_color(border)
+            .px(views::GUTTER)
+            .py(px(10.))
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(
+                div()
+                    .flex()
+                    .items_end()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .id("composer")
+                            .test_support()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                Textarea::new(&self.input)
+                                    .accessibility_id("composer")
+                                    .aria_label(placeholder)
+                                    .small()
+                                    .disabled(!connected)
+                                    .w_full()
+                                    .min_h(views::CONTROL_H)
+                                    .max_h(px(COMPOSER_MAX_H)),
+                            ),
+                    )
+                    .child(views::labelled(
+                        Button::new("composer-send")
+                            .primary()
+                            .small()
+                            .label("Send")
+                            .disabled(!can_send)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.send(window, cx);
+                            })),
+                        "Send",
+                    )),
+            )
+            .child(
+                div()
+                    .id("composer-counter")
+                    .test_support()
+                    .flex()
+                    .justify_end()
+                    .text_size(views::TEXT_CAPTION)
+                    .text_color(if over { danger } else { muted })
+                    .when(over, |d| d.font_weight(FontWeight::SEMIBOLD))
+                    .child(views::text(format!("{used}/{max}"))),
+            )
+    }
+}

@@ -729,7 +729,6 @@ fn search_miss_says_no_messages_match(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-#[ignore = "needs the chat view"]
 fn search_click_on_a_result_opens_its_thread_at_the_message(cx: &mut TestAppContext) {
     let f = setup("contacts", cx);
     let hit = found(cx, &f, "antenna");
@@ -768,7 +767,6 @@ fn search_click_on_a_result_opens_its_thread_at_the_message(cx: &mut TestAppCont
 }
 
 #[gpui_kit::test]
-#[ignore = "needs the chat view"]
 fn search_click_loads_a_message_older_than_the_newest_500(cx: &mut TestAppContext) {
     let f = setup("contacts", cx);
     let node = cx.update(|cx| f.ui.read(cx).node.clone().unwrap());

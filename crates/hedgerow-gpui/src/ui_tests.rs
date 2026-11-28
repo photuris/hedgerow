@@ -4,6 +4,7 @@
 
 #![allow(dead_code, reason = "harness helpers shared across UI test modules")]
 
+mod chat;
 mod contacts;
 mod harness;
 mod shell;
@@ -42,6 +43,8 @@ const POLL_STEP: Duration = Duration::from_millis(10);
 struct Fixture {
     /// Handle to the open 1200×800 headless test window.
     window: AnyWindowHandle,
+    /// Root [`Shell`] view entity owning the active panes.
+    shell: Entity<Shell>,
     /// Shared [`Ui`] state entity owned by the window's [`Shell`].
     ui: Entity<Ui>,
     /// In-memory demo radio driving the session.
@@ -112,6 +115,7 @@ fn setup(view: &str, cx: &mut TestAppContext) -> Fixture {
 
     Fixture {
         window,
+        shell,
         ui,
         fake,
         session,
@@ -368,7 +372,20 @@ fn value_of(cx: &mut TestAppContext, w: AnyWindowHandle, id: impl Into<ElementId
     let id = id.into();
 
     cx.update_window(w, |_, window, _| {
-        window.find(id).value().unwrap_or_default().to_string()
+        if let Some(value) = window.find(id.clone()).value() {
+            return value.to_string();
+        }
+
+        let mut multiline = window.within(id).find_all_by_role(Role::MultilineTextInput);
+
+        if multiline.len() == 1 {
+            return multiline
+                .pop()
+                .and_then(|el| el.value().map(str::to_string))
+                .unwrap_or_default();
+        }
+
+        String::new()
     })
     .expect("read input value")
 }

@@ -1,6 +1,8 @@
 //! Views, bundled icon helpers, and the desktop scale constants shared across
 //! panes.
 
+pub mod chat;
+pub mod composer;
 pub mod confirm;
 pub mod contacts;
 pub mod input;
@@ -56,7 +58,6 @@ pub const TEXT_H1: Pixels = px(24.);
 pub const TEXT_HERO: Pixels = px(32.);
 
 /// Minimum height of buttons, inputs, and selects.
-#[allow(dead_code, reason = "used by form controls")]
 pub const CONTROL_H: Pixels = px(28.);
 
 /// Minimum height of table rows.
