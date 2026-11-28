@@ -11,7 +11,8 @@ use std::fs::File;
 use std::path::Path;
 
 use gpui_kit::{
-    AppContext as _, TitlebarOptions, WindowBounds, WindowDecorations, WindowOptions, px, size,
+    AppContext as _, QuitMode, TitlebarOptions, WindowBounds, WindowDecorations, WindowOptions, px,
+    size,
 };
 use hedgerow_core::config::{Config, data_dir};
 use hedgerow_core::fixtures;
@@ -150,6 +151,7 @@ fn main() {
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
+        .with_quit_mode(QuitMode::LastWindowClosed)
         .run(move |cx| {
             gpui_kit::init(cx);
 
