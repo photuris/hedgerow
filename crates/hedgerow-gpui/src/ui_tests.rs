@@ -4,6 +4,7 @@
 
 #![allow(dead_code, reason = "harness helpers shared across UI test modules")]
 
+mod contacts;
 mod harness;
 mod shell;
 
@@ -277,18 +278,22 @@ fn visible_page(cx: &mut TestAppContext, w: AnyWindowHandle) -> Vec<String> {
     .expect("read visible painted texts")
 }
 
+/// Every text of the last frame on `window` whose element path contains `id`,
+/// in paint order.
+fn texts_in_window(window: &Window, id: &ElementId) -> Vec<String> {
+    test_support::texts(window)
+        .into_iter()
+        .filter(|t| t.path().contains(id))
+        .map(|t| t.text().to_string())
+        .collect()
+}
+
 /// Every text of [`page`] whose element path contains `id`, in paint order.
 fn texts_in(cx: &mut TestAppContext, w: AnyWindowHandle, id: impl Into<ElementId>) -> Vec<String> {
     let id = id.into();
 
-    cx.update_window(w, |_, window, _| {
-        test_support::texts(window)
-            .into_iter()
-            .filter(|t| t.path().contains(&id))
-            .map(|t| t.text().to_string())
-            .collect()
-    })
-    .expect("read texts in element")
+    cx.update_window(w, |_, window, _| texts_in_window(window, &id))
+        .expect("read texts in element")
 }
 
 /// All recorded texts inside `main`, joined with `"\n"`.

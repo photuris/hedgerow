@@ -29,7 +29,12 @@ use tokio::sync::mpsc::unbounded_channel;
 use crate::format;
 use crate::notifier;
 use crate::theme::{self, Theme, Watcher};
-use crate::views::{self, layers::LayerStack, sidebar::Sidebar};
+use crate::views::{
+    self,
+    contacts::{Contacts, ExportDialog},
+    layers::LayerStack,
+    sidebar::Sidebar,
+};
 
 /// How long a toast stays up.
 const TOAST_SECS: u64 = 4;
@@ -372,7 +377,6 @@ pub struct Ui {
     /// Current time, refreshed every [`CLOCK_TICK_SECS`].
     pub now: i64,
     /// The contact card to show in the export dialog, if any.
-    #[allow(dead_code, reason = "read by export dialog")]
     pub exported: Option<String>,
     /// Whether the sidebar is shown. Not saved.
     pub sidebar_open: bool,
@@ -495,7 +499,6 @@ impl Ui {
     }
 
     /// Puts `text` on the system clipboard and announces it in a toast.
-    #[allow(dead_code, reason = "used by export dialog and views")]
     pub fn copy(&mut self, text: &str, cx: &mut Context<Ui>) {
         cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
         self.show_toast("Copied".to_string(), cx);
@@ -898,6 +901,11 @@ pub struct Shell {
     /// Left sidebar view entity, mounted while the sidebar is open and dropped
     /// when it closes so local state starts fresh on reopen.
     sidebar: Option<Entity<Sidebar>>,
+    /// Contacts view entity, mounted while [`View::Contacts`] is active and
+    /// dropped when another view replaces it so filters and dialogs start fresh.
+    contacts: Option<Entity<Contacts>>,
+    /// Contact card export dialog, mounted while [`Ui::exported`] is `Some`.
+    export_dialog: Option<Entity<ExportDialog>>,
     /// Resizable split state shared with `h_resizable`.
     resizable: Entity<ResizableState>,
     /// Whether `resizable.is_resizing()` was true on the last notification.
@@ -956,6 +964,13 @@ impl Shell {
         let sidebar = ui.read(cx).sidebar_open.then(|| {
             cx.new(|cx| Sidebar::new(ui.clone(), layers.clone(), focus_handle.clone(), window, cx))
         });
+        let contacts = matches!(ui.read(cx).view, View::Contacts).then(|| {
+            cx.new(|cx| Contacts::new(ui.clone(), layers.clone(), focus_handle.clone(), window, cx))
+        });
+        let export_dialog =
+            ui.read(cx).exported.clone().map(|uri| {
+                cx.new(|cx| ExportDialog::new(ui.clone(), layers.clone(), uri, window, cx))
+            });
 
         let observe_ui = cx.observe_in(&ui, window, |this, ui, window, cx| {
             if ui.read(cx).raise_window {
@@ -966,6 +981,8 @@ impl Shell {
             }
 
             this.sync_sidebar(window, cx);
+            this.sync_contacts(window, cx);
+            this.sync_export(window, cx);
             cx.notify();
         });
         let observe_resizable = cx.observe(&resizable, |this, resizable, cx| {
@@ -1093,6 +1110,8 @@ impl Shell {
         Shell {
             ui,
             sidebar,
+            contacts,
+            export_dialog,
             resizable,
             was_resizing: false,
             layers,
@@ -1135,6 +1154,41 @@ impl Shell {
         }
     }
 
+    /// Keeps `self.contacts` mounted while [`View::Contacts`] is active and
+    /// drops it otherwise so filters and dialogs start fresh on re-entry.
+    fn sync_contacts(&mut self, window: &mut Window, cx: &mut Context<Shell>) {
+        if matches!(self.ui.read(cx).view, View::Contacts) {
+            if self.contacts.is_none() {
+                self.contacts = Some(cx.new(|cx| {
+                    Contacts::new(
+                        self.ui.clone(),
+                        self.layers.clone(),
+                        self.focus_handle.clone(),
+                        window,
+                        cx,
+                    )
+                }));
+            }
+        } else if let Some(contacts) = self.contacts.take() {
+            contacts.read(cx).clear_layers(cx);
+        }
+    }
+
+    /// Keeps `self.export_dialog` mounted while [`Ui::exported`] is `Some` and
+    /// restores focus via the layer stack when it closes.
+    fn sync_export(&mut self, window: &mut Window, cx: &mut Context<Shell>) {
+        if let Some(uri) = self.ui.read(cx).exported.clone() {
+            if self.export_dialog.is_none() {
+                self.export_dialog = Some(cx.new(|cx| {
+                    ExportDialog::new(self.ui.clone(), self.layers.clone(), uri, window, cx)
+                }));
+            }
+        } else if let Some(dialog) = self.export_dialog.take() {
+            self.layers.remove(dialog.read(cx).focus_handle());
+            self.layers.apply_net(&self.focus_handle, window, cx);
+        }
+    }
+
     /// Returns a handle to the shell's [`Ui`] state entity.
     #[cfg(test)]
     pub fn ui(&self) -> &Entity<Ui> {
@@ -1151,6 +1205,8 @@ impl Render for Shell {
 
         self.layers.clear();
         self.sync_sidebar(window, cx);
+        self.sync_contacts(window, cx);
+        self.sync_export(window, cx);
 
         let (view, node, opened_is_none, unread, sidebar_open, sidebar_width) = {
             let ui = self.ui.read(cx);
@@ -1228,7 +1284,11 @@ impl Render for Shell {
             View::Search(query) => {
                 views::search::render(&self.ui, query, &self.search_scroll, cx).into_any_element()
             }
-            View::Contacts | View::Thread(_) | View::Settings(_) => {
+            View::Contacts => self.contacts.clone().map_or_else(
+                || div().flex_1().min_w_0().min_h_0().into_any_element(),
+                IntoElement::into_any_element,
+            ),
+            View::Thread(_) | View::Settings(_) => {
                 div().flex_1().min_w_0().min_h_0().into_any_element()
             }
         };
@@ -1339,6 +1399,7 @@ impl Render for Shell {
                 )
             })
             .child(div().flex_1().min_w_0().min_h_0().w_full().child(panes))
+            .when_some(self.export_dialog.clone(), |d, dialog| d.child(dialog))
             .when_some(toast, |d, t| d.child(t))
     }
 }

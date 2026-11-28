@@ -2,6 +2,7 @@
 //! panes.
 
 pub mod confirm;
+pub mod contacts;
 pub mod input;
 pub mod layers;
 pub mod search;
@@ -59,7 +60,6 @@ pub const TEXT_HERO: Pixels = px(32.);
 pub const CONTROL_H: Pixels = px(28.);
 
 /// Minimum height of table rows.
-#[allow(dead_code, reason = "used by contacts and channels tables")]
 pub const ROW_H: Pixels = px(32.);
 
 /// Height of aligned pane header bars.

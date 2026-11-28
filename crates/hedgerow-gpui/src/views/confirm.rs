@@ -27,7 +27,6 @@ use crate::views;
 type LayerCallback = Rc<dyn Fn(&mut Window, &mut App)>;
 
 /// A command awaiting confirmation, bound to the radio it was opened for.
-#[allow(dead_code, reason = "used by confirmation dialogs")]
 #[derive(Clone, Debug, PartialEq)]
 pub struct Pending<T> {
     /// The node id of the radio the dialog was opened on.
@@ -36,7 +35,6 @@ pub struct Pending<T> {
     pub action: T,
 }
 
-#[allow(dead_code, reason = "used by confirmation dialogs")]
 impl<T> Pending<T> {
     /// Opens a confirmation for the radio `shown` that the clicked control was
     /// rendered for. When the session is no longer connected to `shown`,
@@ -67,6 +65,7 @@ impl<T> Pending<T> {
     }
 
     /// The current device, if the session is connected to this dialog's radio.
+    #[allow(dead_code, reason = "used by settings confirmation")]
     pub fn device(&self, state: &ConnState) -> Option<DeviceInfo> {
         match state {
             ConnState::Connected(device) if device.node_id == self.node => Some(device.clone()),
@@ -76,7 +75,6 @@ impl<T> Pending<T> {
 }
 
 /// Configuration for a [`confirm`] dialog.
-#[allow(dead_code, reason = "used by confirmation dialogs")]
 pub struct ConfirmProps {
     /// Scope element id for this confirmation layer.
     pub scope_id: ElementId,
@@ -95,7 +93,6 @@ pub struct ConfirmProps {
 
 /// A centred dialog over a dimmed backdrop. Closes on `Close` and when the
 /// backdrop is clicked; clicks inside stay inside.
-#[allow(dead_code, reason = "used by modal dialogs")]
 pub fn modal(
     scope_id: impl Into<ElementId>,
     priority: usize,
@@ -115,7 +112,6 @@ pub fn modal(
 /// the action as a verb. Enter and the primary button confirm; `Close`, Cancel,
 /// and the backdrop cancel. With `props.needs_connection` the confirm button is
 /// disabled unless the session is connected, with tooltip `"Not connected"`.
-#[allow(dead_code, reason = "used by confirmation dialogs")]
 pub fn confirm(
     props: ConfirmProps,
     ui: &Entity<Ui>,
@@ -208,7 +204,6 @@ pub fn confirm(
 
 /// Full-window dimmed scrim that catches every pointer event and closes its
 /// dialog when clicked.
-#[allow(dead_code, reason = "used by modal and confirm dialogs")]
 fn modal_scrim(scope_id: ElementId, on_close: LayerCallback) -> impl ParentElement + IntoElement {
     let close_right = Rc::clone(&on_close);
 
@@ -233,7 +228,6 @@ fn modal_scrim(scope_id: ElementId, on_close: LayerCallback) -> impl ParentEleme
 
 /// Centred `dialog` card with key context `Modal`, title, scrollable body,
 /// focus tracking, and `Close` handling.
-#[allow(dead_code, reason = "used by modal and confirm dialogs")]
 fn modal_card(
     title: String,
     focus_handle: &FocusHandle,
