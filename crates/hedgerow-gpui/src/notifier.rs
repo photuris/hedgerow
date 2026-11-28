@@ -250,7 +250,6 @@ pub fn take_posted() -> Vec<Post> {
 /// Whether a `Received` batch carrying row `id` has been handed to the
 /// notifier.
 #[cfg(test)]
-#[allow(dead_code, reason = "used by notification UI tests")]
 pub fn handled(id: i64) -> bool {
     HANDLED.with(|handled| handled.borrow().contains(&id))
 }

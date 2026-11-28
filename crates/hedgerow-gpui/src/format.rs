@@ -3,8 +3,6 @@
 //! Local-time helpers take unix timestamps and use [`chrono::Local`], so the
 //! results follow the machine's time zone.
 
-#![allow(dead_code, reason = "display helpers used by views")]
-
 use chrono::{DateTime, Local, NaiveDate, TimeZone};
 use gpui_kit::{Hsla, Rgba};
 use hedgerow_core::model::{DeliveryStatus, Message};

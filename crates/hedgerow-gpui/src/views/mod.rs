@@ -36,27 +36,11 @@ pub const TEXT_EYEBROW: Pixels = px(11.);
 /// Caption and metadata font size.
 pub const TEXT_CAPTION: Pixels = px(12.);
 
-/// Secondary text font size.
-#[allow(dead_code, reason = "used by chat and settings views")]
-pub const TEXT_SMALL: Pixels = px(13.);
-
 /// Body font size.
 pub const TEXT_BODY: Pixels = px(14.);
 
 /// Pane title and settings section heading font size.
 pub const TEXT_TITLE: Pixels = px(16.);
-
-/// Level-two heading font size.
-#[allow(dead_code, reason = "used by settings views")]
-pub const TEXT_H2: Pixels = px(20.);
-
-/// Level-one heading font size.
-#[allow(dead_code, reason = "used by pane headers")]
-pub const TEXT_H1: Pixels = px(24.);
-
-/// Hero display font size.
-#[allow(dead_code, reason = "used by hero display headings")]
-pub const TEXT_HERO: Pixels = px(32.);
 
 /// Minimum height of buttons, inputs, and selects.
 pub const CONTROL_H: Pixels = px(28.);
@@ -69,10 +53,6 @@ pub const BAR_H: Pixels = px(44.);
 
 /// Standard page gutter and padding.
 pub const GUTTER: Pixels = px(16.);
-
-/// Corner radius for chips and tags.
-#[allow(dead_code, reason = "used by filter chips and tags")]
-pub const RADIUS_CHIP: Pixels = px(4.);
 
 /// Corner radius for buttons, inputs, rows, and menus.
 pub const RADIUS_CONTROL: Pixels = px(8.);

@@ -6,6 +6,7 @@
 //! that live on the radio (Device, Channels) act at once, behind their own
 //! confirmations.
 
+pub mod channels;
 pub mod connection;
 pub mod device;
 
@@ -26,6 +27,7 @@ use gpui_kit::{
 use hedgerow_core::config::{Config, Transport};
 use hedgerow_core::session::Command;
 
+use self::channels::Channels;
 use self::connection::Connection;
 use self::device::Device;
 use crate::app::{Close, SettingsTab, Ui, View};
@@ -194,6 +196,9 @@ pub struct Settings {
     connection: Option<Entity<Connection>>,
     /// Device tab view entity, mounted while `SettingsTab::Device` is selected.
     pub(crate) device: Option<Entity<Device>>,
+    /// Channels tab view entity, mounted while `SettingsTab::Channels` is
+    /// selected.
+    channels: Option<Entity<Channels>>,
     /// Scroll handle for the settings content page.
     scroll: ScrollHandle,
     /// Subscriptions to `ui` and `draft`.
@@ -217,6 +222,9 @@ impl Settings {
         let device = (tab == SettingsTab::Device).then(|| {
             cx.new(|cx| Device::new(ui.clone(), layers.clone(), shell_focus.clone(), window, cx))
         });
+        let channels = (tab == SettingsTab::Channels).then(|| {
+            cx.new(|cx| Channels::new(ui.clone(), layers.clone(), shell_focus.clone(), window, cx))
+        });
         let observe_ui = cx.observe_in(&ui, window, |this, _, window, cx| {
             this.sync_tab(window, cx);
             cx.notify();
@@ -232,6 +240,7 @@ impl Settings {
             error: None,
             connection,
             device,
+            channels,
             scroll: ScrollHandle::new(),
             _subscriptions: vec![observe_ui, observe_draft],
         }
@@ -278,6 +287,24 @@ impl Settings {
         {
             self.layers.apply_net(&self.shell_focus, window, cx);
         }
+
+        if tab == SettingsTab::Channels {
+            if self.channels.is_none() {
+                self.channels = Some(cx.new(|cx| {
+                    Channels::new(
+                        self.ui.clone(),
+                        self.layers.clone(),
+                        self.shell_focus.clone(),
+                        window,
+                        cx,
+                    )
+                }));
+            }
+        } else if let Some(channels) = self.channels.take()
+            && channels.read(cx).clear_layers()
+        {
+            self.layers.apply_net(&self.shell_focus, window, cx);
+        }
     }
 
     /// Removes any open confirmation layer handles owned by settings tabs from
@@ -285,6 +312,10 @@ impl Settings {
     pub fn clear_layers(&self, cx: &App) {
         if let Some(device) = &self.device {
             device.read(cx).clear_layers(cx);
+        }
+
+        if let Some(channels) = &self.channels {
+            channels.read(cx).clear_layers();
         }
     }
 
@@ -348,7 +379,10 @@ impl Render for Settings {
                 .device
                 .clone()
                 .map_or_else(|| div().into_any_element(), IntoElement::into_any_element),
-            SettingsTab::Channels => div().into_any_element(),
+            SettingsTab::Channels => self
+                .channels
+                .clone()
+                .map_or_else(|| div().into_any_element(), IntoElement::into_any_element),
         };
 
         div()

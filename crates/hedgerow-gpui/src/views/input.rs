@@ -19,10 +19,6 @@ pub enum Ownership {
     /// An authoritative replacement superseded the input's text; replace the
     /// input with this string and drop the stale value without forwarding it.
     Replace(String),
-    /// The input belongs to a closed or superseded opening; drop the pending
-    /// notification without touching app state.
-    #[allow(dead_code, reason = "used by dialog text fields")]
-    Stale,
 }
 
 /// Syncs programmatic replacements into an observed [`InputState`] so
@@ -81,8 +77,6 @@ impl ValueSync {
 ///
 /// When `ownership` reports [`Ownership::Replace`], the helper applies the
 /// replacement through [`ValueSync::set_value`] and drops the stale value.
-/// When `ownership` reports [`Ownership::Stale`], the helper drops the
-/// notification without calling `on_value`.
 pub fn observe_value<V: 'static>(
     input: &Entity<InputState>,
     window: &mut Window,
@@ -116,9 +110,8 @@ pub fn observe_value<V: 'static>(
     (sync, vec![sub, obs])
 }
 
-/// Checks `ownership` and either forwards a changed value to `on_value`,
-/// applies an authoritative replacement to `input`, or drops a stale
-/// notification.
+/// Checks `ownership` and either forwards a changed value to `on_value` or
+/// applies an authoritative replacement to `input`.
 fn forward<V: 'static>(
     sync: &ValueSync,
     ownership: &impl Fn(&mut V, &mut Context<V>) -> Ownership,
@@ -140,7 +133,6 @@ fn forward<V: 'static>(
         Ownership::Replace(text) => {
             sync.set_value(input, text, window, cx);
         }
-        Ownership::Stale => {}
     }
 }
 
@@ -194,8 +186,7 @@ pub fn observe_textarea_value<V: 'static>(
 }
 
 /// Checks `ownership` for a [`TextareaState`] and either forwards a changed
-/// value to `on_value`, applies an authoritative replacement to `textarea`, or
-/// drops a stale notification.
+/// value to `on_value` or applies an authoritative replacement to `textarea`.
 fn forward_textarea<V: 'static>(
     sync: &ValueSync,
     ownership: &impl Fn(&mut V, &mut Context<V>) -> Ownership,
@@ -217,6 +208,5 @@ fn forward_textarea<V: 'static>(
         Ownership::Replace(text) => {
             sync.set_textarea_value(textarea, text, window, cx);
         }
-        Ownership::Stale => {}
     }
 }

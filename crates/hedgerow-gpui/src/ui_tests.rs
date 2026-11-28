@@ -4,6 +4,7 @@
 
 #![allow(dead_code, reason = "harness helpers shared across UI test modules")]
 
+mod channels;
 mod chat;
 mod contacts;
 mod harness;

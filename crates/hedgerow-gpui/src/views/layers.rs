@@ -10,23 +10,18 @@ use gpui_kit::{App, FocusHandle, Window};
 pub const PRIORITY_ROW_MENU: usize = 1;
 
 /// Paint priority for the import contact dialog.
-#[allow(dead_code, reason = "used by import contact modal")]
 pub const PRIORITY_IMPORT: usize = 2;
 
 /// Paint priority for device or connection confirmations.
-#[allow(dead_code, reason = "used by settings confirmation")]
 pub const PRIORITY_SETTINGS: usize = 2;
 
 /// Paint priority for the remove contact confirmation.
-#[allow(dead_code, reason = "used by remove contact confirmation")]
 pub const PRIORITY_REMOVE_CONTACT: usize = 3;
 
 /// Paint priority for channel confirmations.
-#[allow(dead_code, reason = "used by channel confirmation")]
 pub const PRIORITY_CHANNEL: usize = 3;
 
 /// Paint priority for the contact export card dialog.
-#[allow(dead_code, reason = "used by export contact modal")]
 pub const PRIORITY_EXPORT: usize = 4;
 
 /// Paint priority for the passive toast overlay (never pushed onto
