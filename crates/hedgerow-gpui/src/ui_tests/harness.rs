@@ -10,8 +10,8 @@ use hedgerow_core::session::{Command, ConnState, Connector, Session, Update};
 use hedgerow_core::store::Store;
 use tokio::sync::broadcast::error::RecvError;
 
-use super::{has_text, main_text, open_test_window, wait_until};
-use crate::app::{Boot, Hooks, Shell};
+use super::{device, has_text, main_text, open_test_window, setup, wait_until};
+use crate::app::{Boot, Hooks, Shell, View};
 use crate::views;
 
 /// Minimal view that subscribes to a [`Session`]'s broadcast channel, takes
@@ -68,6 +68,8 @@ impl Render for SessionProbe {
 
 #[gpui_kit::test]
 fn the_shell_opens_on_the_placeholder(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .enable_all()
@@ -76,7 +78,7 @@ fn the_shell_opens_on_the_placeholder(cx: &mut TestAppContext) {
     let boot = Boot {
         store: Store::open_memory().unwrap(),
         config: Config::default(),
-        fake: None,
+        fake: Some(fixtures::demo_radio()),
         hooks: Hooks::default(),
         runtime: runtime.handle().clone(),
         theme: None,
@@ -84,6 +86,31 @@ fn the_shell_opens_on_the_placeholder(cx: &mut TestAppContext) {
     let (w, _shell) = open_test_window(cx, |window, cx| cx.new(|cx| Shell::new(&boot, window, cx)));
 
     assert_eq!(main_text(cx, w), "Select a conversation");
+}
+
+#[gpui_kit::test]
+fn setup_connects_the_demo_radio(cx: &mut TestAppContext) {
+    let f = setup("contacts", cx);
+    let expected_node = f.fake.state().device.node_id.clone();
+
+    let (connected, node, view) = cx.update(|cx| {
+        let ui = f.ui.read(cx);
+
+        (
+            matches!(ui.state, ConnState::Connected(_)),
+            ui.node.clone(),
+            ui.view.clone(),
+        )
+    });
+
+    assert!(connected, "expected Ui state to be Connected");
+    assert_eq!(node.as_deref(), Some(expected_node.as_str()));
+    assert_eq!(view, View::Contacts);
+    assert_eq!(device(cx, &f).node_id, expected_node);
+    assert!(
+        !main_text(cx, f.window).contains("Select a conversation"),
+        "Contacts view must not show the empty-view placeholder"
+    );
 }
 
 #[gpui_kit::test]

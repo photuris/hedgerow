@@ -9,14 +9,23 @@ mod harness;
 use std::time::{Duration, Instant};
 
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Bounds, ElementId, Entity, EntityInputHandler, Global,
-    InputEvent as _, KeyDownEvent, KeyUpEvent, Keystroke, MouseButton, MouseDownEvent,
+    AnyWindowHandle, App, AppContext as _, Bounds, Context, ElementId, Entity, EntityInputHandler,
+    Global, InputEvent as _, KeyDownEvent, KeyUpEvent, Keystroke, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, Point, Render, Role, TestAppContext, Window, WindowBounds,
     WindowOptions,
     base::test_support::{self, TextSnapshot},
     px, size,
     test::{ElementSnapshot, TestQueryExt as _, TestWindowExt as _},
 };
+use hedgerow_core::config::Config;
+use hedgerow_core::fixtures;
+use hedgerow_core::model::DeviceInfo;
+use hedgerow_core::radio::FakeRadio;
+use hedgerow_core::session::{ConnState, Session};
+use hedgerow_core::store::Store;
+
+use crate::app::{self, Boot, Hooks, Shell, Ui};
+use crate::notifier;
 
 /// Real-time timeout for waiting on asynchronous session effects.
 const WAIT: Duration = Duration::from_secs(10);
@@ -27,18 +36,128 @@ const SETTLE_ROUNDS: usize = 12;
 /// Sleep duration between real-time polling rounds.
 const POLL_STEP: Duration = Duration::from_millis(10);
 
-/// Marker global tracking whether `gpui_kit::init` has run on a
-/// [`TestAppContext`].
+/// Everything a UI test receives from [`setup`].
+struct Fixture {
+    /// Handle to the open 1200×800 headless test window.
+    window: AnyWindowHandle,
+    /// Shared [`Ui`] state entity owned by the window's [`Shell`].
+    ui: Entity<Ui>,
+    /// In-memory demo radio driving the session.
+    fake: FakeRadio,
+    /// Session handle polled directly by [`wait_session`] without pumping GPUI.
+    session: Session,
+    /// Multi-thread tokio runtime kept alive for the session actor.
+    _runtime: tokio::runtime::Runtime,
+}
+
+/// Marker global tracking whether `gpui_kit::init` and key bindings have run
+/// on a [`TestAppContext`].
 struct HarnessInit;
 
 impl Global for HarnessInit {}
 
-/// Initializes GPUI Kit once per [`TestAppContext`].
+/// Initializes GPUI Kit and application key bindings once per
+/// [`TestAppContext`].
 fn init_harness(cx: &mut App) {
     if !cx.has_global::<HarnessInit>() {
         gpui_kit::init(cx);
+        cx.bind_keys(app::key_bindings());
         cx.set_global(HarnessInit);
     }
+}
+
+/// Starts the real [`Shell`] on `view` (a `HEDGEROW_START_VIEW` value) over
+/// the demo radio and an in-memory store, waits for the connection, and
+/// returns the [`Fixture`].
+fn setup(view: &str, cx: &mut TestAppContext) -> Fixture {
+    cx.executor().allow_parking();
+
+    // A test thread may have run an earlier test: start focused, with no posts.
+    app::set_test_focus(true);
+    notifier::take_posted();
+
+    let fake = fixtures::demo_radio();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("build test tokio runtime");
+    let boot = Boot {
+        store: Store::open_memory().expect("open in-memory store"),
+        config: Config::default(),
+        fake: Some(fake.clone()),
+        hooks: Hooks {
+            start_view: Some(view.into()),
+            ..Hooks::default()
+        },
+        runtime: runtime.handle().clone(),
+        theme: None,
+    };
+    let (window, shell) =
+        open_test_window(cx, |window, cx| cx.new(|cx| Shell::new(&boot, window, cx)));
+    let (ui, session) = cx.update(|cx| {
+        let ui = shell.read(cx).ui().clone();
+        let session = ui.read(cx).session.clone();
+
+        (ui, session)
+    });
+
+    settle(cx, window);
+
+    let connected = cx.update(|cx| matches!(ui.read(cx).state, ConnState::Connected(_)));
+
+    assert!(connected, "the fake radio must be connected");
+
+    Fixture {
+        window,
+        ui,
+        fake,
+        session,
+        _runtime: runtime,
+    }
+}
+
+/// Polls the session's state every 5 ms in real time for at most [`WAIT`]
+/// until `pred` holds, without pumping GPUI so the UI has not consumed the
+/// updates yet.
+fn wait_session(f: &Fixture, pred: impl Fn(&ConnState) -> bool) {
+    let deadline = Instant::now() + WAIT;
+
+    loop {
+        if pred(&f.session.state()) {
+            return;
+        }
+
+        assert!(
+            Instant::now() < deadline,
+            "session did not reach the requested state: {:?}",
+            f.session.state()
+        );
+
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Runs `g` with mutable access to the fixture's [`Ui`] entity.
+fn in_app<R>(
+    cx: &mut TestAppContext,
+    f: &Fixture,
+    g: impl FnOnce(&mut Ui, &mut Context<Ui>) -> R,
+) -> R {
+    cx.update(|cx| f.ui.update(cx, g))
+}
+
+/// The connected device's report.
+fn device(cx: &mut TestAppContext, f: &Fixture) -> DeviceInfo {
+    cx.update(|cx| match &f.ui.read(cx).state {
+        ConnState::Connected(device) => device.clone(),
+        other => panic!("not connected: {other:?}"),
+    })
+}
+
+/// A node id other than the demo radio's.
+fn other_node() -> String {
+    "99".repeat(32)
 }
 
 /// Opens `build` in a 1200×800 headless test window and renders its initial

@@ -15,8 +15,10 @@ workspace = true
 hedgerow-core = { path = "../hedgerow-core" }
 chrono.workspace = true
 dirs.workspace = true
+futures.workspace = true
 gpui-kit.workspace = true
 notify.workspace = true
+notify-rust.workspace = true
 serde.workspace = true
 tokio.workspace = true
 toml.workspace = true

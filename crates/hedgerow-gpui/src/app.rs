@@ -1,27 +1,105 @@
-//! Root shell view and boot configuration shared with `main`.
+//! Root shell view, shared [`Ui`] state entity, GPUI actions, and boot
+//! configuration shared with `main`.
 
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gpui_kit::{
-    Context, FocusHandle, InteractiveElement as _, IntoElement, ParentElement as _, Render,
-    Styled as _, Subscription, Task, TestSupportExt as _, Window, component::ActiveTheme as _, div,
+    AppContext as _, ClipboardItem, Context, Entity, FocusHandle, InteractiveElement as _,
+    IntoElement, KeyBinding, ParentElement as _, Render, Styled as _, Subscription, Task,
+    TestSupportExt as _, Window, component::ActiveTheme as _, div, prelude::FluentBuilder as _,
 };
 use hedgerow_core::config::Config;
+use hedgerow_core::model::{Channel, NotifyMode, ThreadId};
 use hedgerow_core::radio::FakeRadio;
+use hedgerow_core::session::{Command, ConnState, Connector, Guard, Session, Update};
 use hedgerow_core::store::Store;
+use hedgerow_core::text;
+use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::mpsc::unbounded_channel;
 
+use crate::notifier;
 use crate::theme::{self, Theme, Watcher};
 use crate::views;
+
+/// How long a toast stays up.
+const TOAST_SECS: u64 = 4;
+
+/// How often relative times are recomputed.
+const CLOCK_TICK_SECS: u64 = 30;
+
+/// Narrowest sidebar the divider allows, in pixels.
+const SIDEBAR_MIN: u32 = 180;
+
+/// Widest sidebar the divider allows, in pixels.
+const SIDEBAR_MAX: u32 = 480;
+
+/// Narrowest main pane, in pixels, before the sidebar folds away.
+const MAIN_MIN: u32 = 360;
+
+/// Fewest characters of a search that show results.
+pub const MIN_SEARCH_CHARS: usize = 2;
+
+gpui_kit::actions!(
+    hedgerow,
+    [
+        /// Show or hide the sidebar.
+        ToggleSidebar,
+        /// Open the sidebar and focus the search box.
+        FocusSearch,
+        /// Open Settings.
+        OpenSettings,
+        /// Close the topmost layer or view.
+        Close,
+    ]
+);
+
+/// Global shortcut bindings for the application shell.
+///
+/// Uses `cmd-` on macOS and `ctrl-` on other platforms so the bindings resolve
+/// statically without requiring an `App` handle.
+pub fn key_bindings() -> Vec<KeyBinding> {
+    let toggle = if cfg!(target_os = "macos") {
+        "cmd-b"
+    } else {
+        "ctrl-b"
+    };
+    let search = if cfg!(target_os = "macos") {
+        "cmd-f"
+    } else {
+        "ctrl-f"
+    };
+    let settings = if cfg!(target_os = "macos") {
+        "cmd-,"
+    } else {
+        "ctrl-,"
+    };
+
+    vec![
+        KeyBinding::new(
+            toggle,
+            ToggleSidebar,
+            Some("Shell && !Input && !Main && !Modal"),
+        ),
+        KeyBinding::new(
+            search,
+            FocusSearch,
+            Some("(Shell || (Shell > Input)) && !Modal"),
+        ),
+        KeyBinding::new(
+            settings,
+            OpenSettings,
+            Some("(Shell || (Shell > Input)) && !Modal"),
+        ),
+    ]
+}
 
 /// The test hooks, read from the environment once in `main`.
 #[derive(Clone, Default)]
 pub struct Hooks {
     /// `HEDGEROW_EXIT_AFTER_MS`: exit after this many milliseconds.
     pub exit_after_ms: Option<u64>,
-    /// `HEDGEROW_START_VIEW`: the initial view.
-    #[allow(dead_code, reason = "read when view routing is wired into the shell")]
+    /// `HEDGEROW_START_VIEW`: the initial view, see [`View::parse_start`].
     pub start_view: Option<String>,
 }
 
@@ -29,44 +107,821 @@ pub struct Hooks {
 #[derive(Clone)]
 pub struct Boot {
     /// The message store.
-    #[allow(dead_code, reason = "handed to the session when state is wired")]
     pub store: Store,
     /// The loaded (or default) configuration.
     pub config: Config,
     /// The demo radio in UI-test mode; `None` connects a real radio.
-    #[allow(dead_code, reason = "handed to the session when state is wired")]
     pub fake: Option<FakeRadio>,
     /// The test hooks.
     pub hooks: Hooks,
     /// Multi-thread tokio runtime handle for radio session tasks.
-    #[allow(dead_code, reason = "handed to the session when state is wired")]
     pub runtime: tokio::runtime::Handle,
     /// The Omarchy colors file to read and watch; `None` only in tests.
     pub theme: Option<PathBuf>,
 }
 
-/// Root view of the Hedgerow window: manages theme updates, the exit hook,
-/// root focus, and the main pane.
+/// A tab of the settings view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsTab {
+    /// Transport and target.
+    Connection,
+    /// Device name, radio, and power.
+    Device,
+    /// Channel slots.
+    Channels,
+}
+
+/// What the main region shows.
+#[derive(Clone, Debug, PartialEq)]
+pub enum View {
+    /// Nothing selected.
+    None,
+    /// One conversation.
+    Thread(ThreadId),
+    /// The contact list.
+    Contacts,
+    /// The settings.
+    Settings(SettingsTab),
+    /// Message search results for this query, as typed.
+    Search(String),
+}
+
+impl View {
+    /// Parses `HEDGEROW_START_VIEW`: `contacts`,
+    /// `settings:connection|device|channels`, `thread:channel:<idx>`, or
+    /// `thread:contact:<prefix>`. Anything else is `None`.
+    pub fn parse_start(s: &str) -> Option<View> {
+        match s {
+            "contacts" => return Some(View::Contacts),
+            "settings:connection" => return Some(View::Settings(SettingsTab::Connection)),
+            "settings:device" => return Some(View::Settings(SettingsTab::Device)),
+            "settings:channels" => return Some(View::Settings(SettingsTab::Channels)),
+            _ => {}
+        }
+
+        let (kind, key) = s.strip_prefix("thread:")?.split_once(':')?;
+
+        if key.is_empty() {
+            return None;
+        }
+
+        ThreadId::from_parts(kind, key).map(View::Thread)
+    }
+}
+
+/// Keeps a sidebar width within the limits the divider allows.
+pub fn clamp_sidebar(width: u32) -> u32 {
+    width.clamp(SIDEBAR_MIN, SIDEBAR_MAX)
+}
+
+/// `config` with the sidebar `width`, or `None` when it already has it.
+fn with_sidebar_width(config: &Config, width: u32) -> Option<Config> {
+    if config.ui.sidebar_width == width {
+        return None;
+    }
+
+    let mut updated = config.clone();
+
+    updated.ui.sidebar_width = width;
+
+    Some(updated)
+}
+
+/// What a global key chord asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shortcut {
+    /// Show or hide the sidebar.
+    ToggleSidebar,
+    /// Open the sidebar and focus the search box.
+    FocusSearch,
+    /// Open the settings, unless they are already showing.
+    OpenSettings,
+}
+
+/// The window title: `Hedgerow`, or `(N) Hedgerow` with unread messages.
+pub fn window_title(unread: u32) -> String {
+    if unread == 0 {
+        "Hedgerow".to_string()
+    } else {
+        format!("({unread}) Hedgerow")
+    }
+}
+
+/// The node whose data the views show: the connected device, else the one
+/// seen last.
+pub fn node_for(state: &ConnState, store: &Store) -> Option<String> {
+    if let ConnState::Connected(device) = state {
+        return Some(device.node_id.clone());
+    }
+
+    store.last_node().unwrap_or_else(|e| {
+        tracing::warn!("read last node: {e}");
+        None
+    })
+}
+
+/// The node id of the radio `state` is connected to.
+pub fn connected_node(state: &ConnState) -> Option<String> {
+    match state {
+        ConnState::Connected(device) => Some(device.node_id.clone()),
+        _ => None,
+    }
+}
+
+/// What a mounted chat belongs to: its node and, for a channel thread, the
+/// secret of the slot's occupant when the chat was opened.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ChatTarget {
+    /// The open thread.
+    pub(crate) thread: ThreadId,
+    /// The node whose data the chat shows.
+    pub(crate) node: Option<String>,
+    /// The secret held by the thread's channel slot; `None` for a contact
+    /// thread or an empty slot.
+    pub(crate) secret: Option<[u8; 16]>,
+}
+
+impl ChatTarget {
+    /// Reads the target of `thread` on `node` from the store.
+    pub(crate) fn of(store: &Store, node: Option<String>, thread: ThreadId) -> ChatTarget {
+        let channels = match (&thread, &node) {
+            (ThreadId::Channel(_), Some(node)) => store.channels(node).unwrap_or_default(),
+            _ => Vec::new(),
+        };
+
+        ChatTarget::in_channels(&channels, node, thread)
+    }
+
+    /// The target of `thread` on `node` given the node's stored `channels`.
+    pub(crate) fn in_channels(
+        channels: &[Channel],
+        node: Option<String>,
+        thread: ThreadId,
+    ) -> ChatTarget {
+        let secret = match &thread {
+            ThreadId::Channel(idx) => channels.iter().find(|c| c.idx == *idx).map(|c| c.secret),
+            ThreadId::Contact(_) => None,
+        };
+
+        ChatTarget {
+            thread,
+            node,
+            secret,
+        }
+    }
+
+    /// The key that remounts the chat when the node, the thread, or the
+    /// channel in the thread's slot changes.
+    #[allow(dead_code, reason = "used when chat view remounting is wired")]
+    pub(crate) fn key(&self) -> String {
+        format!(
+            "{}:{}:{}:{}",
+            self.node.as_deref().unwrap_or_default(),
+            self.thread.kind(),
+            self.thread.key(),
+            self.secret.map(|s| text::to_hex(&s)).unwrap_or_default(),
+        )
+    }
+}
+
+/// Whether the open thread should be marked read again: only when its newest
+/// incoming message id grew and the window has focus.
+#[allow(dead_code, reason = "used by chat view")]
+pub fn should_mark_read(previous: Option<i64>, newest: Option<i64>, focused: bool) -> bool {
+    focused && newest > previous
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What [`window_focused`] reports in tests.
+    static TEST_FOCUS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+#[cfg(not(test))]
+thread_local! {
+    /// Whether the window is active, updated from `cx.observe_window_activation`.
+    static WINDOW_FOCUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// Sets what [`window_focused`] reports in this test's thread.
+#[cfg(test)]
+pub fn set_test_focus(focused: bool) {
+    TEST_FOCUS.with(|cell| cell.set(focused));
+}
+
+/// Records the window's active state on the UI thread.
+fn set_window_focused(focused: bool) {
+    #[cfg(not(test))]
+    WINDOW_FOCUSED.with(|cell| cell.set(focused));
+
+    #[cfg(test)]
+    let _ = focused;
+}
+
+/// Whether the window has focus. Tests report a focused window unless
+/// [`set_test_focus`] says otherwise.
+pub fn window_focused() -> bool {
+    #[cfg(test)]
+    {
+        TEST_FOCUS.with(std::cell::Cell::get)
+    }
+
+    #[cfg(not(test))]
+    {
+        WINDOW_FOCUSED.with(std::cell::Cell::get)
+    }
+}
+
+/// Current unix time in seconds.
+pub fn now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
+/// Shared state held in one `Entity<Ui>` per window.
+pub struct Ui {
+    /// The message store.
+    pub store: Store,
+    /// The session actor.
+    pub session: Session,
+    /// The configuration in force; the connection settings edit it.
+    pub config: Config,
+    /// Whether the app runs on the demo radio (UI-test mode).
+    pub ui_test: bool,
+    /// Connection state, from session updates.
+    pub state: ConnState,
+    /// The node whose data is shown.
+    pub node: Option<String>,
+    /// Bumped whenever stored data may have changed; views re-read on it.
+    pub revision: u64,
+    /// What the main region shows.
+    pub view: View,
+    /// The toast text, if any.
+    #[allow(dead_code, reason = "read by toast overlay")]
+    pub toast: Option<String>,
+    /// Current time, refreshed every [`CLOCK_TICK_SECS`].
+    #[allow(dead_code, reason = "read by views for relative times")]
+    pub now: i64,
+    /// The contact card to show in the export dialog, if any.
+    #[allow(dead_code, reason = "read by export dialog")]
+    pub exported: Option<String>,
+    /// Whether the sidebar is shown. Not saved.
+    pub sidebar_open: bool,
+    /// Sidebar width in pixels, always within the divider's limits.
+    pub sidebar_width: u32,
+    /// Whether the window is too narrow for the sidebar and [`MAIN_MIN`].
+    narrow: bool,
+    /// Whether narrowing the window hid the sidebar, so widening it again
+    /// brings the sidebar back. Showing or hiding it by hand clears this.
+    folded: bool,
+    /// The text in the sidebar's search box.
+    #[allow(dead_code, reason = "read by search box")]
+    pub search: String,
+    /// Set to ask the sidebar's search box to take focus; the box clears it.
+    #[allow(dead_code, reason = "read by search box")]
+    pub focus_search: bool,
+    /// The message the open chat should scroll to and flash, once.
+    #[allow(dead_code, reason = "read by chat view")]
+    pub reveal: Option<i64>,
+    /// Set when a notification click asks the shell to activate the window.
+    pub raise_window: bool,
+    /// Identifies the latest toast, so an old timer does not clear a new one.
+    toast_seq: u64,
+    /// The (thread, node) pair last marked read by opening it.
+    opened: Option<(ThreadId, String)>,
+    /// The view a search replaced, which clearing the search brings back.
+    before_search: Option<View>,
+    /// The view the settings replaced, which closing them brings back.
+    before_settings: Option<View>,
+    /// Foreground task draining session broadcast updates.
+    updates_task: Option<Task<()>>,
+    /// Timer task clearing the active toast after [`TOAST_SECS`].
+    toast_task: Option<Task<()>>,
+}
+
+impl Ui {
+    /// Spawns the session inside `boot.runtime` and builds the initial state.
+    fn new(boot: &Boot) -> Ui {
+        let connector = match &boot.fake {
+            Some(radio) => Connector::Fake(radio.clone()),
+            None => Connector::Real,
+        };
+        let session = {
+            let _guard = boot.runtime.enter();
+
+            Session::spawn(
+                boot.store.clone(),
+                boot.config.connection.clone(),
+                connector,
+            )
+        };
+        let state = session.state();
+        let node = node_for(&state, &boot.store);
+        let view = boot
+            .hooks
+            .start_view
+            .as_deref()
+            .and_then(View::parse_start)
+            .unwrap_or(View::None);
+
+        Ui {
+            store: boot.store.clone(),
+            session,
+            config: boot.config.clone(),
+            ui_test: boot.fake.is_some(),
+            state,
+            node,
+            revision: 0,
+            view,
+            toast: None,
+            now: now_secs(),
+            exported: None,
+            sidebar_open: true,
+            sidebar_width: clamp_sidebar(boot.config.ui.sidebar_width),
+            narrow: false,
+            folded: false,
+            search: String::new(),
+            focus_search: false,
+            reveal: None,
+            raise_window: false,
+            toast_seq: 0,
+            opened: None,
+            before_search: None,
+            before_settings: None,
+            updates_task: None,
+            toast_task: None,
+        }
+    }
+
+    /// Tells every view that stored data may have changed.
+    pub fn bump(&mut self, cx: &mut Context<Ui>) {
+        self.revision += 1;
+        cx.notify();
+    }
+
+    /// Shows `text` for [`TOAST_SECS`].
+    pub fn show_toast(&mut self, text: String, cx: &mut Context<Ui>) {
+        self.toast_seq += 1;
+        let id = self.toast_seq;
+
+        self.toast = Some(text);
+        cx.notify();
+
+        self.toast_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_secs(TOAST_SECS))
+                .await;
+
+            let _ = this.update(cx, |this, cx| {
+                if this.toast_seq == id {
+                    this.toast = None;
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    /// Tells the user that a confirmed action was dropped because the radio
+    /// it was meant for is gone or its state no longer matches.
+    pub fn show_cancelled(&mut self, cx: &mut Context<Ui>) {
+        self.show_toast("The radio changed; action cancelled".to_string(), cx);
+    }
+
+    /// Puts `text` on the system clipboard and announces it in a toast.
+    #[allow(dead_code, reason = "used by export dialog and views")]
+    pub fn copy(&mut self, text: &str, cx: &mut Context<Ui>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
+        self.show_toast("Copied".to_string(), cx);
+    }
+
+    /// Logs a failed store write and tells the user.
+    fn report(&mut self, what: &str, error: &hedgerow_core::Error, cx: &mut Context<Ui>) {
+        tracing::warn!("{what}: {error}");
+        self.show_toast(format!("{what}: {error}"), cx);
+    }
+
+    /// Takes the state from the session (the authority) and recomputes the node.
+    fn sync_state(&mut self, cx: &mut Context<Ui>) {
+        self.apply_state(self.session.state(), cx);
+    }
+
+    /// Stores `state` and recomputes the node.
+    pub(crate) fn apply_state(&mut self, state: ConnState, cx: &mut Context<Ui>) {
+        self.node = node_for(&state, &self.store);
+        self.state = state;
+        cx.notify();
+    }
+
+    /// Consumes session updates in a foreground task until the session stops.
+    pub(crate) fn run_updates(&mut self, cx: &mut Context<Ui>) {
+        // Subscribe first, then read the state: nothing sent in between is lost.
+        let mut updates = self.session.subscribe();
+
+        self.sync_state(cx);
+        self.bump(cx);
+
+        self.updates_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                match updates.recv().await {
+                    Ok(Update::State(state)) => {
+                        if this
+                            .update(cx, |this, cx| this.apply_state(state, cx))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Ok(Update::StoreChanged) => {
+                        if this.update(cx, |this, cx| this.bump(cx)).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(Update::Received { .. }) => {}
+                    Ok(Update::Notice(text)) => {
+                        if this
+                            .update(cx, |this, cx| this.show_toast(text, cx))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Ok(Update::Exported(uri)) => {
+                        let ok = this.update(cx, |this, cx| {
+                            this.exported = Some(uri);
+                            cx.notify();
+                        });
+
+                        if ok.is_err() {
+                            break;
+                        }
+                    }
+                    Err(RecvError::Lagged(_)) => {
+                        let ok = this.update(cx, |this, cx| {
+                            this.sync_state(cx);
+                            this.bump(cx);
+                        });
+
+                        if ok.is_err() {
+                            break;
+                        }
+                    }
+                    Err(RecvError::Closed) => break,
+                }
+            }
+        }));
+    }
+
+    /// Opens `thread`. The shell's opening effect marks it read once the view
+    /// has been observed, so a message that lands in between is not marked
+    /// read before the chat has seen it.
+    pub fn select(&mut self, thread: ThreadId, cx: &mut Context<Ui>) {
+        // Forget the last open so clicking the open thread marks it read again.
+        self.opened = None;
+        self.view = View::Thread(thread);
+        self.reveal = None;
+        cx.notify();
+    }
+
+    /// Opens the thread of `rendered` and has its chat scroll to message `id`
+    /// and flash it. `rendered` is the node and channel the clicked result
+    /// was drawn for; if the radio or the slot's channel has changed since,
+    /// nothing opens and the user is told.
+    #[allow(dead_code, reason = "used by search results view")]
+    pub(crate) fn open_message(&mut self, rendered: &ChatTarget, id: i64, cx: &mut Context<Ui>) {
+        let live = ChatTarget::of(&self.store, self.node.clone(), rendered.thread.clone());
+        let connected = connected_node(&self.session.state());
+
+        if live != *rendered || connected.is_some_and(|n| Some(&n) != rendered.node.as_ref()) {
+            self.show_cancelled(cx);
+
+            return;
+        }
+
+        self.select(rendered.thread.clone(), cx);
+        self.reveal = Some(id);
+        cx.notify();
+    }
+
+    /// Opens the conversation of row `id` of `node`, for a click on its
+    /// notification, and asks the shell to raise the window. A click that
+    /// races a radio switch is dropped, so it never opens another radio's
+    /// history; so is a row whose channel is gone.
+    pub(crate) fn open_notification(&mut self, node: &str, id: i64, cx: &mut Context<Ui>) {
+        let held = connected_node(&self.session.state());
+
+        if held.as_deref() != Some(node) || self.node.as_deref() != Some(node) {
+            return;
+        }
+
+        match self.store.message(node, id) {
+            Ok(Some(message)) => {
+                // The row's current slot, so a moved channel opens where it is now.
+                self.select(message.thread, cx);
+                self.raise_window = true;
+                cx.notify();
+            }
+            Ok(None) => {}
+            Err(e) => tracing::warn!("open notification: {e}"),
+        }
+    }
+
+    /// Sets when `thread` raises a notification, on the current node.
+    #[allow(dead_code, reason = "used by sidebar row menu")]
+    pub fn set_notify(&mut self, thread: &ThreadId, mode: NotifyMode, cx: &mut Context<Ui>) {
+        let Some(node) = self.node.clone() else {
+            return;
+        };
+
+        if let Err(e) = self.store.set_notify(&node, thread, mode) {
+            self.report("Could not change notifications", &e, cx);
+        }
+
+        self.bump(cx);
+    }
+
+    /// Shows or hides the sidebar.
+    pub fn toggle_sidebar(&mut self, cx: &mut Context<Ui>) {
+        self.sidebar_open = !self.sidebar_open;
+        self.folded = false;
+        cx.notify();
+    }
+
+    /// Opens the sidebar if needed and asks its search box for focus.
+    fn open_search(&mut self, cx: &mut Context<Ui>) {
+        self.sidebar_open = true;
+        self.focus_search = true;
+        self.folded = false;
+        cx.notify();
+    }
+
+    /// Takes the window width in pixels. Becoming narrower than the sidebar
+    /// plus [`MAIN_MIN`] hides the sidebar; widening past that again shows
+    /// it, unless it was shown or hidden by hand in between.
+    pub fn set_window_width(&mut self, width: f64, cx: &mut Context<Ui>) {
+        let narrow = width < f64::from(self.sidebar_width + MAIN_MIN);
+
+        if narrow == self.narrow {
+            return;
+        }
+
+        self.narrow = narrow;
+
+        if narrow && self.sidebar_open {
+            self.sidebar_open = false;
+            self.folded = true;
+            cx.notify();
+        } else if !narrow && self.folded {
+            self.sidebar_open = true;
+            self.folded = false;
+            cx.notify();
+        }
+    }
+
+    /// Runs the action of a global key chord.
+    fn run_shortcut(&mut self, shortcut: Shortcut, cx: &mut Context<Ui>) {
+        match shortcut {
+            Shortcut::ToggleSidebar => self.toggle_sidebar(cx),
+            Shortcut::FocusSearch => self.open_search(cx),
+            Shortcut::OpenSettings => {
+                if !matches!(self.view, View::Settings(_)) {
+                    self.open_settings(SettingsTab::Connection, cx);
+                }
+            }
+        }
+    }
+
+    /// Takes new text for the search box. From [`MIN_SEARCH_CHARS`] on the
+    /// main region shows the results, remembering the view they replace;
+    /// shorter text brings that view back.
+    #[allow(dead_code, reason = "used by sidebar search box")]
+    pub fn set_search(&mut self, text: String, cx: &mut Context<Ui>) {
+        let active = text.trim().chars().count() >= MIN_SEARCH_CHARS;
+        let current = self.view.clone();
+
+        self.search = text.clone();
+
+        match (active, current) {
+            (true, View::Search(_)) => self.view = View::Search(text),
+            (true, other) => {
+                self.before_search = Some(other);
+                self.view = View::Search(text);
+            }
+            (false, View::Search(_)) => {
+                self.view = self.before_search.take().unwrap_or(View::None);
+            }
+            (false, _) => {}
+        }
+
+        cx.notify();
+    }
+
+    /// Shows the settings at `tab`, remembering the view they replace.
+    pub fn open_settings(&mut self, tab: SettingsTab, cx: &mut Context<Ui>) {
+        if !matches!(self.view, View::Settings(_)) {
+            self.before_settings = Some(self.view.clone());
+        }
+
+        self.view = View::Settings(tab);
+        cx.notify();
+    }
+
+    /// Leaves the settings for the view they replaced.
+    #[allow(dead_code, reason = "used by settings view")]
+    pub fn close_settings(&mut self, cx: &mut Context<Ui>) {
+        self.view = self.before_settings.take().unwrap_or(View::None);
+        cx.notify();
+    }
+
+    /// Updates the sidebar width during a divider drag without saving it.
+    #[allow(dead_code, reason = "used by sidebar resizable pane")]
+    pub fn drag_to(&mut self, width: u32, cx: &mut Context<Ui>) {
+        let clamped = clamp_sidebar(width);
+
+        // Skip the notification at a limit, or every pointer move would re-render.
+        if self.sidebar_width != clamped {
+            self.sidebar_width = clamped;
+            cx.notify();
+        }
+    }
+
+    /// Ends a divider drag and saves the new width when it changed. UI-test
+    /// mode keeps it in memory only.
+    #[allow(dead_code, reason = "used by sidebar resizable pane")]
+    pub fn end_drag(&mut self, width: u32, cx: &mut Context<Ui>) {
+        let clamped = clamp_sidebar(width);
+        let changed = self.sidebar_width != clamped;
+
+        self.sidebar_width = clamped;
+
+        let Some(updated) = with_sidebar_width(&self.config, clamped) else {
+            if changed {
+                cx.notify();
+            }
+
+            return;
+        };
+
+        self.config = updated.clone();
+        cx.notify();
+
+        if self.ui_test {
+            return;
+        }
+
+        if let Err(e) = updated.save() {
+            self.report("Could not save settings", &e, cx);
+        }
+    }
+
+    /// The node id of the connected radio, `None` unless the session is
+    /// connected. Reads the state at call time.
+    #[allow(dead_code, reason = "used by confirmation dialogs and views")]
+    pub fn connected_node(&self) -> Option<String> {
+        connected_node(&self.state)
+    }
+
+    /// Sends `cmd` so that the session runs it only while it is still
+    /// connected to `node` and `guard` holds. The check happens in the
+    /// session, so it covers state changes this UI has not consumed yet.
+    #[allow(dead_code, reason = "used by views and confirmation dialogs")]
+    pub fn send_guarded(&self, node: &str, guard: Guard, cmd: Command) {
+        self.session.send(Command::Guarded {
+            node: node.to_string(),
+            guard,
+            cmd: Box::new(cmd),
+        });
+    }
+
+    /// Marks the open thread read once per (thread, node) pair; covers a
+    /// thread opened before the node was known.
+    pub fn mark_open_read(&mut self, cx: &mut Context<Ui>) {
+        let (View::Thread(thread), Some(node)) = (self.view.clone(), self.node.clone()) else {
+            return;
+        };
+        let key = (thread, node);
+
+        if self.opened.as_ref() == Some(&key) {
+            return;
+        }
+
+        self.opened = Some(key.clone());
+        self.mark_read_on(&key.1, &key.0, cx);
+    }
+
+    /// Marks `thread` read.
+    #[allow(dead_code, reason = "used by sidebar row menu and chat view")]
+    pub fn mark_read(&mut self, thread: &ThreadId, cx: &mut Context<Ui>) {
+        if let Some(node) = self.node.clone() {
+            self.mark_read_on(&node, thread, cx);
+        }
+    }
+
+    /// Marks `thread` of `node` read and bumps the revision.
+    fn mark_read_on(&mut self, node: &str, thread: &ThreadId, cx: &mut Context<Ui>) {
+        if let Err(e) = self.store.mark_read(node, thread) {
+            self.report("Could not mark as read", &e, cx);
+        }
+
+        self.bump(cx);
+    }
+
+    /// Marks `thread` unread. When it is the open thread the selection is
+    /// cleared, or the open-thread rules would mark it read again.
+    #[allow(dead_code, reason = "used by sidebar row menu")]
+    pub fn mark_unread(&mut self, thread: &ThreadId, cx: &mut Context<Ui>) {
+        let Some(node) = self.node.clone() else {
+            return;
+        };
+
+        if let Err(e) = self.store.mark_unread(&node, thread) {
+            self.report("Could not mark as unread", &e, cx);
+        }
+
+        if self.view == View::Thread(thread.clone()) {
+            self.view = View::None;
+            self.opened = None;
+        }
+
+        self.bump(cx);
+    }
+
+    /// Takes direct conversation `thread` off the sidebar until its next
+    /// message. When it is the open thread the selection is cleared.
+    #[allow(dead_code, reason = "used by sidebar row menu")]
+    pub fn archive(&mut self, thread: &ThreadId, cx: &mut Context<Ui>) {
+        let Some(node) = self.node.clone() else {
+            return;
+        };
+
+        if let Err(e) = self.store.archive(&node, thread) {
+            self.report("Could not archive", &e, cx);
+        }
+
+        if self.view == View::Thread(thread.clone()) {
+            self.view = View::None;
+            self.opened = None;
+        }
+
+        self.bump(cx);
+    }
+
+    /// Puts archived direct conversation `thread` back on the sidebar.
+    #[allow(dead_code, reason = "used by sidebar row menu")]
+    pub fn unarchive(&mut self, thread: &ThreadId, cx: &mut Context<Ui>) {
+        let Some(node) = self.node.clone() else {
+            return;
+        };
+
+        if let Err(e) = self.store.unarchive(&node, thread) {
+            self.report("Could not unarchive", &e, cx);
+        }
+
+        self.bump(cx);
+    }
+
+    /// Marks every conversation read.
+    #[allow(dead_code, reason = "used by sidebar")]
+    pub fn mark_all_read(&mut self, cx: &mut Context<Ui>) {
+        let Some(node) = self.node.clone() else {
+            return;
+        };
+
+        if let Err(e) = self.store.mark_all_read(&node) {
+            self.report("Could not mark all as read", &e, cx);
+        }
+
+        self.bump(cx);
+    }
+}
+
+/// Root view of the Hedgerow window: owns [`Ui`], manages theme updates, the
+/// notifier, clock ticks, window bounds and title, the exit hook, root focus,
+/// and the main pane.
 pub struct Shell {
+    /// Central application state shared with every view.
+    ui: Entity<Ui>,
     /// Active Omarchy theme, if one is present on disk.
     theme: Option<Theme>,
     /// Root keyboard focus handle.
     focus_handle: FocusHandle,
+    /// Last window title set on the platform window, to skip redundant updates.
+    last_title: String,
     /// Whether the first frame log marker has already been emitted.
     logged_first_frame: bool,
-    /// Window subscriptions kept alive with the shell.
+    /// Window and entity subscriptions kept alive with the shell.
     _subscriptions: Vec<Subscription>,
-    /// Background tasks owned by the shell (theme watch, exit hook).
-    /// Declared before `_theme_watcher` so the channel receiver drops before
-    /// the watcher thread stops and drops its sender.
+    /// Background tasks owned by the shell (theme watch, notifier, clicks,
+    /// clock tick, exit hook). Declared before `_theme_watcher` so the channel
+    /// receiver drops before the watcher thread stops and drops its sender.
     _tasks: Vec<Task<()>>,
     /// Keeps the Omarchy theme watcher alive while the shell lives.
     _theme_watcher: Option<Watcher>,
 }
 
 impl Shell {
-    /// Creates the root shell view, applies the initial theme, starts the
-    /// Omarchy theme watcher and optional exit hook, and takes focus.
+    /// Creates the root shell view, builds and wires [`Ui`], applies the
+    /// initial theme, starts background tasks, and takes focus.
     pub fn new(boot: &Boot, window: &mut Window, cx: &mut Context<Shell>) -> Shell {
         let initial_theme = boot.theme.as_deref().and_then(|path| {
             if path == theme::omarchy_theme_path() {
@@ -77,7 +932,20 @@ impl Shell {
         });
 
         theme::apply(initial_theme.as_ref(), window.appearance(), cx);
+        set_window_focused(window.is_window_active());
 
+        let ui = cx.new(|_| Ui::new(boot));
+        let width = f64::from(window.viewport_size().width);
+
+        ui.update(cx, |ui, cx| {
+            ui.set_window_width(width, cx);
+            ui.run_updates(cx);
+        });
+
+        let observe_ui = cx.observe_in(&ui, window, |this, _, window, cx| {
+            this.sync_effects(window, cx);
+            cx.notify();
+        });
         let observe_appearance = cx.observe_window_appearance(window, |this, window, cx| {
             if this.theme.is_some() {
                 return;
@@ -86,6 +954,14 @@ impl Shell {
             theme::apply(None, window.appearance(), cx);
             window.refresh();
             cx.notify();
+        });
+        let observe_activation = cx.observe_window_activation(window, |_, window, _| {
+            set_window_focused(window.is_window_active());
+        });
+        let observe_bounds = cx.observe_window_bounds(window, |this, window, cx| {
+            let width = f64::from(window.viewport_size().width);
+
+            this.ui.update(cx, |ui, cx| ui.set_window_width(width, cx));
         });
 
         let mut tasks = Vec::new();
@@ -123,6 +999,46 @@ impl Shell {
             Some(watcher)
         });
 
+        // Clicks on notifications come from notify-rust's threads; a tokio
+        // channel carries them to the UI thread.
+        let (clicks_tx, mut clicks_rx) = unbounded_channel();
+        let weak_ui = ui.downgrade();
+
+        tasks.push(cx.spawn(async move |_, cx| {
+            notifier::run(weak_ui, clicks_tx, cx).await;
+        }));
+
+        let weak_ui = ui.downgrade();
+
+        tasks.push(cx.spawn(async move |_, cx| {
+            while let Some((node, id)) = clicks_rx.recv().await {
+                let ok = weak_ui.update(cx, |ui, cx| ui.open_notification(&node, id, cx));
+
+                if ok.is_err() {
+                    break;
+                }
+            }
+        }));
+
+        let weak_ui = ui.downgrade();
+
+        tasks.push(cx.spawn(async move |_, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_secs(CLOCK_TICK_SECS))
+                    .await;
+
+                let ok = weak_ui.update(cx, |ui, cx| {
+                    ui.now = now_secs();
+                    cx.notify();
+                });
+
+                if ok.is_err() {
+                    break;
+                }
+            }
+        }));
+
         if let Some(ms) = boot.hooks.exit_after_ms {
             tasks.push(cx.spawn(async move |_, cx| {
                 cx.background_executor()
@@ -136,13 +1052,76 @@ impl Shell {
 
         window.focus(&focus_handle, cx);
 
-        Shell {
+        let mut shell = Shell {
+            ui,
             theme: initial_theme,
             focus_handle,
+            last_title: String::new(),
             logged_first_frame: false,
-            _subscriptions: vec![observe_appearance],
+            _subscriptions: vec![
+                observe_ui,
+                observe_appearance,
+                observe_activation,
+                observe_bounds,
+            ],
             _tasks: tasks,
             _theme_watcher: theme_watcher,
+        };
+
+        shell.sync_effects(window, cx);
+
+        shell
+    }
+
+    /// Returns a handle to the shell's [`Ui`] state entity.
+    #[cfg(test)]
+    pub fn ui(&self) -> &Entity<Ui> {
+        &self.ui
+    }
+
+    /// Applies effects derived from [`Ui`] state: marking a newly opened
+    /// thread read, updating the window title when the unread total changes,
+    /// and activating the window after a notification click.
+    fn sync_effects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let needs_mark_read = {
+            let ui = self.ui.read(cx);
+
+            match (&ui.view, &ui.node) {
+                (View::Thread(thread), Some(node)) => ui
+                    .opened
+                    .as_ref()
+                    .is_none_or(|(t, n)| t != thread || n != node),
+                _ => false,
+            }
+        };
+
+        if needs_mark_read {
+            self.ui.update(cx, |ui, cx| ui.mark_open_read(cx));
+        }
+
+        let (unread, should_raise) = {
+            let ui = self.ui.read(cx);
+            let unread = ui.node.as_deref().map_or(0, |node| {
+                ui.store.unread_total(node).unwrap_or_else(|e| {
+                    tracing::warn!("unread total: {e}");
+                    0
+                })
+            });
+
+            (unread, ui.raise_window)
+        };
+        let title = window_title(unread);
+
+        if title != self.last_title {
+            self.last_title = title.clone();
+            window.set_window_title(&title);
+        }
+
+        if should_raise {
+            self.ui.update(cx, |ui, _| {
+                ui.raise_window = false;
+            });
+            window.activate_window();
         }
     }
 }
@@ -154,6 +1133,7 @@ impl Render for Shell {
             tracing::info!("first frame");
         }
 
+        let show_placeholder = matches!(self.ui.read(cx).view, View::None);
         let theme = cx.theme();
 
         div()
@@ -161,6 +1141,18 @@ impl Render for Shell {
             .test_support()
             .key_context("Shell")
             .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
+                this.ui
+                    .update(cx, |ui, cx| ui.run_shortcut(Shortcut::ToggleSidebar, cx));
+            }))
+            .on_action(cx.listener(|this, _: &FocusSearch, _, cx| {
+                this.ui
+                    .update(cx, |ui, cx| ui.run_shortcut(Shortcut::FocusSearch, cx));
+            }))
+            .on_action(cx.listener(|this, _: &OpenSettings, _, cx| {
+                this.ui
+                    .update(cx, |ui, cx| ui.run_shortcut(Shortcut::OpenSettings, cx));
+            }))
             .size_full()
             .flex()
             .flex_col()
@@ -171,6 +1163,7 @@ impl Render for Shell {
                 div()
                     .id("main")
                     .test_support()
+                    .key_context("Main")
                     .flex_1()
                     .min_w_0()
                     .min_h_0()
@@ -178,7 +1171,288 @@ impl Render for Shell {
                     .items_center()
                     .justify_center()
                     .text_color(theme.muted_foreground)
-                    .child(views::text("Select a conversation")),
+                    .when(show_placeholder, |this| {
+                        this.child(views::text("Select a conversation"))
+                    }),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use hedgerow_core::fixtures;
+
+    use super::*;
+
+    mod parse_start {
+        use super::*;
+
+        #[test]
+        fn should_parse_a_channel_thread() {
+            assert_eq!(
+                View::parse_start("thread:channel:2"),
+                Some(View::Thread(ThreadId::Channel(2)))
+            );
+        }
+
+        #[test]
+        fn should_parse_a_contact_thread() {
+            assert_eq!(
+                View::parse_start("thread:contact:a1a1a1a1a1a1"),
+                Some(View::Thread(ThreadId::Contact("a1a1a1a1a1a1".into())))
+            );
+        }
+
+        #[test]
+        fn should_parse_contacts() {
+            assert_eq!(View::parse_start("contacts"), Some(View::Contacts));
+        }
+
+        #[test]
+        fn should_parse_each_settings_tab() {
+            for (value, tab) in [
+                ("settings:connection", SettingsTab::Connection),
+                ("settings:device", SettingsTab::Device),
+                ("settings:channels", SettingsTab::Channels),
+            ] {
+                assert_eq!(
+                    View::parse_start(value),
+                    Some(View::Settings(tab)),
+                    "{value}"
+                );
+            }
+        }
+
+        #[test]
+        fn should_ignore_unknown_values() {
+            for value in [
+                "",
+                "contact",
+                "settings",
+                "settings:",
+                "settings:other",
+                "thread:",
+                "thread:channel:",
+                "thread:channel:x",
+                "thread:channel:300",
+                "thread:contact:",
+                "thread:room:1",
+            ] {
+                assert_eq!(View::parse_start(value), None, "{value:?}");
+            }
+        }
+    }
+
+    mod clamp_sidebar {
+        use super::*;
+
+        #[test]
+        fn should_raise_a_narrow_sidebar_to_180() {
+            assert_eq!(clamp_sidebar(0), 180);
+            assert_eq!(clamp_sidebar(179), 180);
+        }
+
+        #[test]
+        fn should_cut_a_wide_sidebar_to_480() {
+            assert_eq!(clamp_sidebar(481), 480);
+            assert_eq!(clamp_sidebar(u32::MAX), 480);
+        }
+
+        #[test]
+        fn should_keep_the_limits_and_everything_between() {
+            assert_eq!(clamp_sidebar(180), 180);
+            assert_eq!(clamp_sidebar(260), 260);
+            assert_eq!(clamp_sidebar(480), 480);
+        }
+    }
+
+    mod with_sidebar_width {
+        use super::*;
+
+        #[test]
+        fn should_return_none_when_the_width_is_unchanged() {
+            assert_eq!(with_sidebar_width(&Config::default(), 260), None);
+        }
+
+        #[test]
+        fn should_change_only_the_sidebar_width() {
+            let updated = with_sidebar_width(&Config::default(), 300).unwrap();
+            let mut expected = Config::default();
+
+            expected.ui.sidebar_width = 300;
+
+            assert_eq!(updated, expected);
+        }
+    }
+
+    mod window_title {
+        use super::*;
+
+        #[test]
+        fn should_be_plain_without_unread() {
+            assert_eq!(window_title(0), "Hedgerow");
+        }
+
+        #[test]
+        fn should_lead_with_the_unread_count() {
+            assert_eq!(window_title(7), "(7) Hedgerow");
+        }
+    }
+
+    mod should_mark_read {
+        use super::*;
+
+        #[test]
+        fn should_mark_when_a_newer_message_arrives_in_focus() {
+            assert!(should_mark_read(Some(4), Some(5), true));
+            assert!(should_mark_read(None, Some(1), true));
+        }
+
+        #[test]
+        fn should_not_mark_when_the_window_is_unfocused() {
+            assert!(!should_mark_read(Some(4), Some(5), false));
+        }
+
+        #[test]
+        fn should_not_mark_when_nothing_newer_arrived() {
+            assert!(!should_mark_read(Some(5), Some(5), true));
+            assert!(!should_mark_read(Some(5), None, true));
+            assert!(!should_mark_read(None, None, true));
+        }
+    }
+
+    mod node_for {
+        use super::*;
+
+        #[test]
+        fn should_use_the_connected_device() {
+            let store = Store::open_memory().unwrap();
+            let device = fixtures::demo_radio().state().device.clone();
+
+            assert_eq!(
+                node_for(&ConnState::Connected(device.clone()), &store),
+                Some(device.node_id)
+            );
+        }
+
+        #[test]
+        fn should_fall_back_to_the_last_node_when_not_connected() {
+            let store = Store::open_memory().unwrap();
+            let device = fixtures::demo_radio().state().device.clone();
+
+            store.save_device(&device).unwrap();
+
+            assert_eq!(
+                node_for(&ConnState::Disconnected, &store),
+                Some(device.node_id)
+            );
+        }
+
+        #[test]
+        fn should_be_none_on_a_first_run() {
+            let store = Store::open_memory().unwrap();
+
+            assert_eq!(node_for(&ConnState::Connecting, &store), None);
+        }
+    }
+
+    mod key_bindings {
+        use std::rc::Rc;
+
+        use gpui_kit::{KeyBindingContextPredicate, KeyContext, Keystroke, OperatingSystem};
+
+        use super::*;
+
+        /// Host OS matching the build target, used to resolve `secondary-`.
+        fn host_os() -> OperatingSystem {
+            if cfg!(target_os = "macos") {
+                OperatingSystem::Mac
+            } else if cfg!(target_os = "windows") {
+                OperatingSystem::Windows
+            } else {
+                OperatingSystem::Linux
+            }
+        }
+
+        /// Builds a stack of single-identifier key contexts for predicate checks.
+        fn contexts(names: &[&str]) -> Vec<KeyContext> {
+            names
+                .iter()
+                .map(|name| KeyContext::parse(name).unwrap())
+                .collect()
+        }
+
+        #[test]
+        fn should_bind_the_three_chords() {
+            let bindings = super::super::key_bindings();
+
+            assert_eq!(bindings.len(), 3);
+
+            let os = host_os();
+            let toggle_pred = Rc::new(
+                KeyBindingContextPredicate::parse("Shell && !Input && !Main && !Modal").unwrap(),
+            );
+            let global_pred = Rc::new(
+                KeyBindingContextPredicate::parse("(Shell || (Shell > Input)) && !Modal").unwrap(),
+            );
+
+            assert_eq!(bindings[0].keystrokes().len(), 1);
+            assert_eq!(
+                bindings[0].keystrokes()[0].inner(),
+                &Keystroke::parse_with_os("secondary-b", os).unwrap()
+            );
+            assert!(bindings[0].action().as_any().is::<ToggleSidebar>());
+            assert_eq!(bindings[0].predicate(), Some(Rc::clone(&toggle_pred)));
+
+            assert_eq!(bindings[1].keystrokes().len(), 1);
+            assert_eq!(
+                bindings[1].keystrokes()[0].inner(),
+                &Keystroke::parse_with_os("secondary-f", os).unwrap()
+            );
+            assert!(bindings[1].action().as_any().is::<FocusSearch>());
+            assert_eq!(bindings[1].predicate(), Some(Rc::clone(&global_pred)));
+
+            assert_eq!(bindings[2].keystrokes().len(), 1);
+            assert_eq!(
+                bindings[2].keystrokes()[0].inner(),
+                &Keystroke::parse_with_os("secondary-,", os).unwrap()
+            );
+            assert!(bindings[2].action().as_any().is::<OpenSettings>());
+            assert_eq!(bindings[2].predicate(), Some(Rc::clone(&global_pred)));
+
+            // Verify predicate depth matching across Shell, Main, Input, and Modal.
+            assert!(toggle_pred.depth_of(&contexts(&["Shell"])).is_some());
+            assert!(
+                toggle_pred
+                    .depth_of(&contexts(&["Shell", "Main"]))
+                    .is_none()
+            );
+            assert!(
+                toggle_pred
+                    .depth_of(&contexts(&["Shell", "Input"]))
+                    .is_none()
+            );
+            assert!(
+                toggle_pred
+                    .depth_of(&contexts(&["Shell", "Modal"]))
+                    .is_none()
+            );
+
+            assert_eq!(global_pred.depth_of(&contexts(&["Shell"])), Some(1));
+            assert_eq!(
+                global_pred.depth_of(&contexts(&["Shell", "Input"])),
+                Some(2)
+            );
+            assert!(
+                global_pred
+                    .depth_of(&contexts(&["Shell", "Modal"]))
+                    .is_none()
+            );
+            assert!(
+                global_pred
+                    .depth_of(&contexts(&["Shell", "Modal", "Input"]))
+                    .is_none()
+            );
+        }
     }
 }

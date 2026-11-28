@@ -2,6 +2,7 @@
 
 mod app;
 mod format;
+mod notifier;
 mod theme;
 #[cfg(test)]
 mod ui_tests;
@@ -154,6 +155,7 @@ fn main() {
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(move |cx| {
             gpui_kit::init(cx);
+            cx.bind_keys(app::key_bindings());
 
             let (titlebar, window_decorations) = if decorations {
                 (
