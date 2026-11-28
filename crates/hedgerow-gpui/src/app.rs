@@ -907,6 +907,9 @@ pub struct Shell {
     focus_handle: FocusHandle,
     /// Last window title set on the platform window, to skip redundant updates.
     last_title: String,
+    /// `(view, node)` seen by the last render, to schedule opening reads after
+    /// a frame is drawn when either changes.
+    last_view_node: Option<(View, Option<String>)>,
     /// Whether the first frame log marker has already been emitted.
     logged_first_frame: bool,
     /// Window and entity subscriptions kept alive with the shell.
@@ -942,8 +945,14 @@ impl Shell {
             ui.run_updates(cx);
         });
 
-        let observe_ui = cx.observe_in(&ui, window, |this, _, window, cx| {
-            this.sync_effects(window, cx);
+        let observe_ui = cx.observe_in(&ui, window, |_, ui, window, cx| {
+            if ui.read(cx).raise_window {
+                ui.update(cx, |ui, _| {
+                    ui.raise_window = false;
+                });
+                window.activate_window();
+            }
+
             cx.notify();
         });
         let observe_appearance = cx.observe_window_appearance(window, |this, window, cx| {
@@ -1052,11 +1061,12 @@ impl Shell {
 
         window.focus(&focus_handle, cx);
 
-        let mut shell = Shell {
+        Shell {
             ui,
             theme: initial_theme,
             focus_handle,
             last_title: String::new(),
+            last_view_node: None,
             logged_first_frame: false,
             _subscriptions: vec![
                 observe_ui,
@@ -1066,11 +1076,7 @@ impl Shell {
             ],
             _tasks: tasks,
             _theme_watcher: theme_watcher,
-        };
-
-        shell.sync_effects(window, cx);
-
-        shell
+        }
     }
 
     /// Returns a handle to the shell's [`Ui`] state entity.
@@ -1078,28 +1084,16 @@ impl Shell {
     pub fn ui(&self) -> &Entity<Ui> {
         &self.ui
     }
+}
 
-    /// Applies effects derived from [`Ui`] state: marking a newly opened
-    /// thread read, updating the window title when the unread total changes,
-    /// and activating the window after a notification click.
-    fn sync_effects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let needs_mark_read = {
-            let ui = self.ui.read(cx);
-
-            match (&ui.view, &ui.node) {
-                (View::Thread(thread), Some(node)) => ui
-                    .opened
-                    .as_ref()
-                    .is_none_or(|(t, n)| t != thread || n != node),
-                _ => false,
-            }
-        };
-
-        if needs_mark_read {
-            self.ui.update(cx, |ui, cx| ui.mark_open_read(cx));
+impl Render for Shell {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.logged_first_frame {
+            self.logged_first_frame = true;
+            tracing::info!("first frame");
         }
 
-        let (unread, should_raise) = {
+        let (view, node, opened_is_none, unread) = {
             let ui = self.ui.read(cx);
             let unread = ui.node.as_deref().map_or(0, |node| {
                 ui.store.unread_total(node).unwrap_or_else(|e| {
@@ -1108,7 +1102,12 @@ impl Shell {
                 })
             });
 
-            (unread, ui.raise_window)
+            (
+                ui.view.clone(),
+                ui.node.clone(),
+                ui.opened.is_none(),
+                unread,
+            )
         };
         let title = window_title(unread);
 
@@ -1117,23 +1116,20 @@ impl Shell {
             window.set_window_title(&title);
         }
 
-        if should_raise {
-            self.ui.update(cx, |ui, _| {
-                ui.raise_window = false;
+        let view_node = (view.clone(), node.clone());
+        let reselected = matches!(&view, View::Thread(_)) && node.is_some() && opened_is_none;
+
+        if self.last_view_node.as_ref() != Some(&view_node) || reselected {
+            self.last_view_node = Some(view_node);
+
+            let ui = self.ui.clone();
+
+            window.on_next_frame(move |_, cx| {
+                ui.update(cx, |ui, cx| ui.mark_open_read(cx));
             });
-            window.activate_window();
-        }
-    }
-}
-
-impl Render for Shell {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if !self.logged_first_frame {
-            self.logged_first_frame = true;
-            tracing::info!("first frame");
         }
 
-        let show_placeholder = matches!(self.ui.read(cx).view, View::None);
+        let show_placeholder = matches!(view, View::None);
         let theme = cx.theme();
 
         div()

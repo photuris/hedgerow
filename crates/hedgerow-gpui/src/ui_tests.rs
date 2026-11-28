@@ -193,13 +193,17 @@ fn open_test_window<V: Render>(
 }
 
 /// Lets asynchronous session work settle in real time: twelve rounds of a
-/// 10 ms real sleep, draining parked tasks, and rendering a frame on `w`.
+/// 10 ms real sleep, draining parked tasks, running pending next-frame
+/// callbacks, and rendering a frame on `w`.
 fn settle(cx: &mut TestAppContext, w: AnyWindowHandle) {
     for _ in 0..SETTLE_ROUNDS {
         std::thread::sleep(POLL_STEP);
         cx.run_until_parked();
-        cx.update_window(w, |_, window, cx| window.render_frame(cx))
-            .expect("render settled frame");
+        cx.update_window(w, |_, window, cx| {
+            window.simulate_next_frame(cx);
+            window.render_frame(cx);
+        })
+        .expect("render settled frame");
     }
 }
 
@@ -217,6 +221,7 @@ fn wait_until(
 
         let ready = cx
             .update_window(w, |_, window, cx| {
+                window.simulate_next_frame(cx);
                 window.render_frame(cx);
                 pred(window)
             })
@@ -235,13 +240,16 @@ fn wait_until(
     }
 }
 
-/// Advances the GPUI test clock by `d`, drains parked tasks, and renders a
-/// fresh frame on `w`.
+/// Advances the GPUI test clock by `d`, drains parked tasks, runs pending
+/// next-frame callbacks, and renders a fresh frame on `w`.
 fn advance(cx: &mut TestAppContext, w: AnyWindowHandle, d: Duration) {
     cx.executor().advance_clock(d);
     cx.run_until_parked();
-    cx.update_window(w, |_, window, cx| window.render_frame(cx))
-        .expect("render frame after clock advance");
+    cx.update_window(w, |_, window, cx| {
+        window.simulate_next_frame(cx);
+        window.render_frame(cx);
+    })
+    .expect("render frame after clock advance");
 }
 
 /// Every text recorded in the last frame of `w` (visible or clipped), in paint

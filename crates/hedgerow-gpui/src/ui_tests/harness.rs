@@ -114,6 +114,96 @@ fn setup_connects_the_demo_radio(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn an_unrendered_selection_keeps_its_unread(cx: &mut TestAppContext) {
+    use hedgerow_core::model::ThreadId;
+
+    use super::{in_app, settle};
+
+    let f = setup("contacts", cx);
+    let node = device(cx, &f).node_id;
+    let unread = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            f.ui.read(cx)
+                .store
+                .threads(&node)
+                .unwrap()
+                .into_iter()
+                .find(|t| t.thread == ThreadId::Channel(0))
+                .unwrap()
+                .unread
+        })
+    };
+    let before = unread(cx);
+
+    assert!(before > 0);
+    in_app(cx, &f, |ui, cx| ui.select(ThreadId::Channel(0), cx));
+    // Replace the requested thread with Contacts before drawing any thread frame.
+    in_app(cx, &f, |ui, cx| {
+        ui.view = View::Contacts;
+        cx.notify();
+    });
+    settle(cx, f.window);
+    assert_eq!(
+        unread(cx),
+        before,
+        "an unrendered selection must not clear unread history"
+    );
+}
+
+#[gpui_kit::test]
+fn the_opening_read_waits_for_the_first_frame(cx: &mut TestAppContext) {
+    use hedgerow_core::model::{DeliveryStatus, Direction, NewMessage, ThreadId};
+
+    use super::{in_app, settle};
+
+    let f = setup("contacts", cx);
+    let node = device(cx, &f).node_id;
+
+    in_app(cx, &f, |ui, cx| ui.select(ThreadId::Channel(0), cx));
+    // No frame or executor pump has run since selecting the thread.
+    let id = in_app(cx, &f, |ui, cx| {
+        let id = ui
+            .store
+            .insert_message(
+                &node,
+                &NewMessage {
+                    thread: ThreadId::Channel(0),
+                    direction: Direction::In,
+                    sender: Some("Review".into()),
+                    text: "arrived before the first thread snapshot".into(),
+                    sender_ts: 2_000_000_001,
+                    received_at: crate::app::now_secs(),
+                    path_len: None,
+                    snr: None,
+                    status: DeliveryStatus::Received,
+                },
+            )
+            .unwrap()
+            .unwrap();
+
+        ui.bump(cx);
+        id
+    });
+    settle(cx, f.window);
+
+    let unread = cx.update(|cx| {
+        f.ui.read(cx)
+            .store
+            .threads(&node)
+            .unwrap()
+            .into_iter()
+            .find(|t| t.thread == ThreadId::Channel(0))
+            .unwrap()
+            .unread
+    });
+
+    assert_eq!(
+        unread, 0,
+        "row {id} arrived before the first thread snapshot and must be included in the opening read"
+    );
+}
+
+#[gpui_kit::test]
 fn a_session_update_reaches_a_test_window(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
 
