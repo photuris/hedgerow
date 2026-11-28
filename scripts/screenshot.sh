@@ -11,7 +11,18 @@ cd "$(dirname "$0")/.."
 view="${1:-thread:channel:0}"
 out="${2:-docs/screenshot.png}"
 tmp=$(mktemp -d)
-trap 'kill "${app:-}" "${xvfb:-}" 2>/dev/null || true; rm -rf "$tmp"' EXIT
+cleanup() {
+    if [[ -n "${app:-}" ]]; then
+        kill -TERM -- "-$app" 2>/dev/null || true
+        wait "$app" 2>/dev/null || true
+    fi
+    if [[ -n "${xvfb:-}" ]]; then
+        kill -TERM "$xvfb" 2>/dev/null || true
+        wait "$xvfb" 2>/dev/null || true
+    fi
+    rm -rf "$tmp"
+}
+trap cleanup EXIT
 
 if [[ -z "${HEDGEROW_BIN:-}" ]]; then
     cargo build -p hedgerow-gui
@@ -25,7 +36,7 @@ until [[ -s "$tmp/display" ]]; do sleep 0.1; done
 
 display=":$(cat "$tmp/display")"
 
-env -u WAYLAND_DISPLAY -u HYPRLAND_INSTANCE_SIGNATURE -u SWAYSOCK \
+setsid env -u WAYLAND_DISPLAY -u HYPRLAND_INSTANCE_SIGNATURE -u SWAYSOCK \
     DISPLAY="$display" GPUI_X11_SCALE_FACTOR=2 XDG_CURRENT_DESKTOP=Hyprland \
     VK_ICD_FILENAMES= LIBGL_ALWAYS_SOFTWARE=1 NO_COLOR=1 RUST_LOG=info \
     HEDGEROW_UI_TEST=1 HEDGEROW_EXIT_AFTER_MS=9000 HEDGEROW_START_VIEW="$view" \
