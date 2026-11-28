@@ -7,6 +7,7 @@
 mod chat;
 mod contacts;
 mod harness;
+mod settings;
 mod shell;
 
 use std::time::{Duration, Instant};

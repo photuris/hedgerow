@@ -1,0 +1,556 @@
+//! Headless UI tests for the settings view: connection draft validation and
+//! saving, device form editing and revert, confirmation lifecycle across
+//! device updates and disconnects, stale-state guards, and shortcut fencing.
+
+use gpui_kit::{
+    AppContext as _, ElementId, InputEvent as _, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Role, TestAppContext,
+    test::{ElementSnapshot, TestQueryExt as _, TestWindowExt as _},
+};
+use hedgerow_core::session::{Command, ConnState};
+
+use super::{
+    Fixture, button, device, has_text, in_app, other_node, page, raw_click, settle, setup,
+    value_of, wait_session,
+};
+use crate::app::{SettingsTab, View};
+
+/// The warning shown in the device confirmation dialog when radio parameters
+/// change.
+const RADIO_WARNING: &str = "Radios only hear each other with identical frequency, bandwidth, spreading factor, and coding rate.";
+
+/// Whether a dialog currently renders a button labelled `label`.
+fn dialog_has_button(cx: &mut TestAppContext, f: &Fixture, label: &str) -> bool {
+    let dialog_id = ElementId::from("dialog");
+
+    cx.update_window(f.window, |_, window, _| {
+        window
+            .find_all_by_role(Role::Button)
+            .into_iter()
+            .any(|el| el.label() == Some(label) && el.path().contains(&dialog_id))
+    })
+    .expect("query dialog buttons")
+}
+
+/// Clicks `snap`'s center through raw pointer events and settles.
+fn click_snapshot(cx: &mut TestAppContext, f: &Fixture, snap: &ElementSnapshot) {
+    assert!(snap.visible(), "target {:?} is not visible", snap.path());
+
+    let pos = snap.bounds().center();
+
+    cx.update_window(f.window, |_, window, cx| {
+        let modifiers = window.modifiers();
+
+        window.dispatch_event(
+            MouseMoveEvent {
+                position: pos,
+                pressed_button: None,
+                modifiers,
+            }
+            .to_platform_input(),
+            cx,
+        );
+        window.dispatch_event(
+            MouseDownEvent {
+                button: MouseButton::Left,
+                position: pos,
+                modifiers,
+                click_count: 1,
+                first_mouse: false,
+            }
+            .to_platform_input(),
+            cx,
+        );
+        window.dispatch_event(
+            MouseUpEvent {
+                button: MouseButton::Left,
+                position: pos,
+                modifiers,
+                click_count: 1,
+            }
+            .to_platform_input(),
+            cx,
+        );
+    })
+    .expect("click_snapshot");
+    settle(cx, f.window);
+}
+
+/// Replaces the entire text of single-line input `id` with `text` and renders
+/// a frame.
+fn replace_input(cx: &mut TestAppContext, f: &Fixture, id: &'static str, text: &str) {
+    cx.update_window(f.window, |_, window, cx| {
+        window.click(id, cx);
+        window.press("secondary-a", cx);
+        window.press("backspace", cx);
+
+        if !text.is_empty() {
+            window.input(text, cx);
+        }
+
+        window.render_frame(cx);
+    })
+    .expect("replace_input");
+}
+
+/// Opens the `Select` with id `id`, steps down `steps_down` options, confirms
+/// with Enter, settles, and checks that the accessibility value became
+/// `expected`.
+fn choose_select(
+    cx: &mut TestAppContext,
+    f: &Fixture,
+    id: &'static str,
+    steps_down: usize,
+    expected: &str,
+) {
+    cx.update_window(f.window, |_, window, cx| {
+        window.within(id).click("input", cx);
+
+        for _ in 0..steps_down {
+            window.press("down", cx);
+        }
+
+        window.press("enter", cx);
+    })
+    .expect("choose_select");
+    settle(cx, f.window);
+
+    assert_eq!(
+        value_of(cx, f.window, id),
+        expected,
+        "select {id} did not commit {expected:?}"
+    );
+}
+
+/// Clicks transport radio option `ix` (`0` = Bluetooth, `1` = USB serial,
+/// `2` = TCP) and settles.
+fn pick_transport(cx: &mut TestAppContext, f: &Fixture, ix: usize) {
+    cx.update_window(f.window, |_, window, cx| {
+        window.within("transport").click(ix, cx);
+    })
+    .expect("pick_transport");
+    settle(cx, f.window);
+}
+
+#[gpui_kit::test]
+fn device_confirm_builds_all_settings_and_revert(cx: &mut TestAppContext) {
+    let f = setup("settings:device", cx);
+
+    replace_input(cx, &f, "dev-power", "18");
+    replace_input(cx, &f, "dev-freq", "915.125");
+    choose_select(cx, &f, "dev-bw", 1, "125 kHz");
+    choose_select(cx, &f, "dev-sf", 2, "9");
+    choose_select(cx, &f, "dev-cr", 1, "4/6");
+    choose_select(cx, &f, "dev-loc", 2, "Share (preferences)");
+    replace_input(cx, &f, "dev-name", "New node");
+
+    cx.update_window(f.window, |_, window, cx| {
+        window.click("dev-manual-add", cx);
+        window.click("dev-multi-acks", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    let apply = button(cx, f.window, "Apply", false);
+
+    click_snapshot(cx, &f, &apply);
+
+    let shown = page(cx, f.window).join("\n");
+
+    assert!(shown.contains("TX power: 20 dBm → 18 dBm"), "{shown}");
+    assert!(shown.contains("Frequency: 910.525 MHz → 915.125 MHz"));
+    assert!(shown.contains("Bandwidth: 62.5 kHz → 125 kHz"));
+    assert!(shown.contains(RADIO_WARNING));
+    assert!(
+        f.fake.state().frames.is_empty(),
+        "Apply must not send before confirming"
+    );
+
+    let confirm = button(cx, f.window, "Apply", true);
+
+    click_snapshot(cx, &f, &confirm);
+
+    let d = f.fake.state().device.clone();
+
+    assert_eq!(
+        (
+            d.tx_power,
+            d.radio_freq,
+            d.radio_bw,
+            d.sf,
+            d.cr,
+            d.adv_loc_policy
+        ),
+        (18, 915_125, 125_000, 9, 6, 2)
+    );
+    assert_eq!(d.name, "New node");
+    assert!(d.manual_add_contacts);
+    assert_eq!(d.multi_acks, 1);
+    assert_eq!(button(cx, f.window, "Apply", false).disabled(), Some(true));
+
+    replace_input(cx, &f, "dev-power", "17");
+
+    let revert = button(cx, f.window, "Revert", false);
+
+    click_snapshot(cx, &f, &revert);
+
+    assert_eq!(value_of(cx, f.window, "dev-power"), "18");
+}
+
+#[gpui_kit::test]
+fn clean_form_reinitializes_and_dirty_form_is_preserved(cx: &mut TestAppContext) {
+    let f = setup("settings:device", cx);
+    let mut report = device(cx, &f);
+
+    report.tx_power = 19;
+    in_app(cx, &f, |ui, cx| {
+        ui.apply_state(ConnState::Connected(report.clone()), cx);
+    });
+    settle(cx, f.window);
+    assert_eq!(value_of(cx, f.window, "dev-power"), "19");
+
+    replace_input(cx, &f, "dev-power", "17");
+    report.tx_power = 18;
+    in_app(cx, &f, |ui, cx| {
+        ui.apply_state(ConnState::Connected(report), cx);
+    });
+    settle(cx, f.window);
+
+    assert_eq!(value_of(cx, f.window, "dev-power"), "17");
+}
+
+#[gpui_kit::test]
+fn confirmation_diff_stays_valid_when_device_changes(cx: &mut TestAppContext) {
+    let f = setup("settings:device", cx);
+
+    replace_input(cx, &f, "dev-power", "18");
+
+    let apply = button(cx, f.window, "Apply", false);
+
+    click_snapshot(cx, &f, &apply);
+    assert!(
+        dialog_has_button(cx, &f, "Apply"),
+        "the TX power confirmation is open"
+    );
+
+    // The radio changes frequency behind the open dialog.
+    f.fake.state().device.radio_freq = 915_000;
+    f.session.send(Command::Refresh);
+    settle(cx, f.window);
+    assert_eq!(device(cx, &f).radio_freq, 915_000);
+
+    // The dialog lists only TX power: it must not stay open to send a frequency.
+    if dialog_has_button(cx, &f, "Apply") {
+        let confirm = button(cx, f.window, "Apply", true);
+
+        click_snapshot(cx, &f, &confirm);
+    }
+
+    assert_eq!(
+        f.fake.state().device.radio_freq,
+        915_000,
+        "a confirmation that lists only TX power must not reset a newer frequency"
+    );
+}
+
+#[gpui_kit::test]
+fn confirmation_closes_when_device_changes(cx: &mut TestAppContext) {
+    let f = setup("settings:device", cx);
+
+    replace_input(cx, &f, "dev-power", "18");
+
+    let apply = button(cx, f.window, "Apply", false);
+
+    click_snapshot(cx, &f, &apply);
+
+    f.fake.state().device.radio_freq = 915_000;
+    f.session.send(Command::Refresh);
+    settle(cx, f.window);
+
+    assert!(
+        !dialog_has_button(cx, &f, "Apply"),
+        "the stale dialog must close"
+    );
+}
+
+#[gpui_kit::test]
+fn device_confirmation_is_disabled_after_disconnect(cx: &mut TestAppContext) {
+    let f = setup("settings:device", cx);
+
+    replace_input(cx, &f, "dev-power", "18");
+
+    let apply = button(cx, f.window, "Apply", false);
+
+    click_snapshot(cx, &f, &apply);
+
+    // One render after the state change, before the next-frame effect that
+    // closes the dialog has run: the confirm button must already be disabled.
+    in_app(cx, &f, |ui, cx| ui.apply_state(ConnState::Disconnected, cx));
+    cx.update_window(f.window, |_, window, cx| window.render_frame(cx))
+        .unwrap();
+
+    let confirm = button(cx, f.window, "Apply", true);
+
+    assert_eq!(
+        confirm.disabled(),
+        Some(true),
+        "every radio command button must be disabled after disconnect"
+    );
+    assert_eq!(confirm.description(), Some("Not connected"));
+}
+
+#[gpui_kit::test]
+fn confirmation_closes_when_the_session_disconnects(cx: &mut TestAppContext) {
+    let f = setup("settings:device", cx);
+
+    replace_input(cx, &f, "dev-power", "18");
+
+    let apply = button(cx, f.window, "Apply", false);
+
+    click_snapshot(cx, &f, &apply);
+
+    f.session.send(Command::Disconnect);
+    settle(cx, f.window);
+
+    assert!(cx.update(|cx| matches!(f.ui.read(cx).state, ConnState::Disconnected)));
+    assert!(!dialog_has_button(cx, &f, "Apply"));
+}
+
+#[gpui_kit::test]
+fn dirty_form_does_not_cross_nodes(cx: &mut TestAppContext) {
+    let f = setup("settings:device", cx);
+
+    replace_input(cx, &f, "dev-power", "18");
+
+    let mut other = device(cx, &f);
+
+    other.node_id = other_node();
+    other.name = "Other radio".into();
+    other.tx_power = 7;
+    in_app(cx, &f, |ui, cx| {
+        ui.apply_state(ConnState::Connected(other), cx);
+    });
+    settle(cx, f.window);
+
+    assert_eq!(
+        value_of(cx, f.window, "dev-name"),
+        "Other radio",
+        "a draft for the previous node must not appear as the new radio's settings"
+    );
+    assert_eq!(value_of(cx, f.window, "dev-power"), "7");
+}
+
+#[gpui_kit::test]
+fn hidden_tcp_port_does_not_block_ble_save(cx: &mut TestAppContext) {
+    let f = setup("settings:connection", cx);
+
+    pick_transport(cx, &f, 2);
+    replace_input(cx, &f, "tcp-port", "oops");
+    pick_transport(cx, &f, 0);
+    replace_input(cx, &f, "ble-device", "Demo Node");
+
+    let before = f.fake.state().calls.len();
+    let save = button(cx, f.window, "Save", false);
+
+    click_snapshot(cx, &f, &save);
+
+    assert_eq!(
+        cx.update(|cx| f.ui.read(cx).config.connection.ble_device.clone()),
+        "Demo Node",
+        "a BLE save must ignore a hidden invalid TCP port"
+    );
+    assert!(f.fake.state().calls.len() > before);
+}
+
+#[gpui_kit::test]
+fn invalid_tcp_port_still_blocks_a_tcp_save(cx: &mut TestAppContext) {
+    let f = setup("settings:connection", cx);
+
+    pick_transport(cx, &f, 2);
+    replace_input(cx, &f, "tcp-host", "radio.invalid");
+    replace_input(cx, &f, "tcp-port", "oops");
+
+    let save = button(cx, f.window, "Save", false);
+
+    click_snapshot(cx, &f, &save);
+
+    assert!(has_text(
+        cx,
+        f.window,
+        "The TCP port must be a number from 0 to 65535"
+    ));
+    assert_ne!(
+        cx.update(|cx| f.ui.read(cx).config.connection.tcp_host.clone()),
+        "radio.invalid"
+    );
+}
+
+#[gpui_kit::test]
+fn save_waits_for_a_change_then_closes_back_to_the_view_it_replaced(cx: &mut TestAppContext) {
+    let f = setup("contacts", cx);
+
+    in_app(cx, &f, |ui, cx| {
+        ui.open_settings(SettingsTab::Connection, cx);
+    });
+    settle(cx, f.window);
+    assert_eq!(
+        button(cx, f.window, "Save", false).disabled(),
+        Some(true),
+        "nothing to save yet"
+    );
+
+    replace_input(cx, &f, "ble-device", "Other Node");
+
+    let save = button(cx, f.window, "Save", false);
+
+    click_snapshot(cx, &f, &save);
+
+    assert_eq!(
+        cx.update(|cx| f.ui.read(cx).config.connection.ble_device.clone()),
+        "Other Node"
+    );
+    assert_eq!(cx.update(|cx| f.ui.read(cx).view.clone()), View::Contacts);
+}
+
+#[gpui_kit::test]
+fn close_and_escape_drop_the_draft(cx: &mut TestAppContext) {
+    let f = setup("contacts", cx);
+    let saved = cx.update(|cx| f.ui.read(cx).config.connection.ble_device.clone());
+
+    in_app(cx, &f, |ui, cx| {
+        ui.open_settings(SettingsTab::Connection, cx);
+    });
+    settle(cx, f.window);
+    replace_input(cx, &f, "ble-device", "Other Node");
+
+    let close = button(cx, f.window, "Close", false);
+
+    click_snapshot(cx, &f, &close);
+
+    assert_eq!(cx.update(|cx| f.ui.read(cx).view.clone()), View::Contacts);
+    assert_eq!(
+        cx.update(|cx| f.ui.read(cx).config.connection.ble_device.clone()),
+        saved
+    );
+
+    in_app(cx, &f, |ui, cx| {
+        ui.open_settings(SettingsTab::Connection, cx);
+    });
+    settle(cx, f.window);
+    assert_eq!(
+        value_of(cx, f.window, "ble-device"),
+        saved,
+        "a reopened page starts from the saved settings"
+    );
+
+    cx.update_window(f.window, |_, window, cx| {
+        window.click("settings", cx);
+        window.press("escape", cx);
+    })
+    .unwrap();
+    settle(cx, f.window);
+
+    assert_eq!(cx.update(|cx| f.ui.read(cx).view.clone()), View::Contacts);
+}
+
+#[gpui_kit::test]
+fn whitespace_name_has_no_empty_confirmation(cx: &mut TestAppContext) {
+    let f = setup("settings:device", cx);
+
+    replace_input(cx, &f, "dev-name", " Demo Node ");
+
+    assert_eq!(
+        button(cx, f.window, "Apply", false).disabled(),
+        Some(true),
+        "the trimmed name is unchanged, so Apply must stay disabled"
+    );
+}
+
+#[gpui_kit::test]
+fn settings_plan_rechecks_actor_before_ui_consumes_updates(cx: &mut TestAppContext) {
+    let f = setup("settings:device", cx);
+
+    replace_input(cx, &f, "dev-power", "18");
+
+    let apply = button(cx, f.window, "Apply", false);
+
+    click_snapshot(cx, &f, &apply);
+    assert!(has_text(cx, f.window, "TX power: 20 dBm → 18 dBm"));
+
+    f.fake.state().device.radio_freq = 915_000;
+    f.session.send(Command::Refresh);
+    wait_session(
+        &f,
+        |s| matches!(s, ConnState::Connected(d) if d.radio_freq == 915_000),
+    );
+
+    // Precondition: the UI has not consumed the refresh and the confirmation
+    // button is still painted on the frame.
+    assert_eq!(
+        device(cx, &f).radio_freq,
+        910_525,
+        "the UI consumed the update"
+    );
+    assert!(
+        dialog_has_button(cx, &f, "Apply"),
+        "Apply confirm button must still be painted before raw dispatch"
+    );
+
+    raw_click(cx, f.window, "dialog-confirm");
+    settle(cx, f.window);
+
+    assert_eq!(
+        f.fake.state().device.radio_freq,
+        915_000,
+        "a TX-power-only dialog reset the frequency the UI had not yet seen"
+    );
+}
+
+/// The actor guard must compare the original untrimmed name.
+#[gpui_kit::test]
+fn r2_apply_accepts_untrimmed_device_name(cx: &mut TestAppContext) {
+    let f = setup("settings:device", cx);
+
+    f.fake.state().device.name = " Demo Node ".into();
+    f.session.send(Command::Refresh);
+    settle(cx, f.window);
+    assert_eq!(device(cx, &f).name, " Demo Node ");
+
+    replace_input(cx, &f, "dev-power", "18");
+
+    let apply = button(cx, f.window, "Apply", false);
+
+    click_snapshot(cx, &f, &apply);
+
+    let confirm = button(cx, f.window, "Apply", true);
+
+    click_snapshot(cx, &f, &confirm);
+
+    assert_eq!(
+        f.fake.state().device.tx_power,
+        18,
+        "legitimate Apply was refused"
+    );
+    assert!(!f.fake.state().frames.is_empty());
+}
+
+#[gpui_kit::test]
+fn ctrl_b_in_a_settings_input_leaves_the_sidebar_open(cx: &mut TestAppContext) {
+    let f = setup("settings:device", cx);
+
+    cx.update_window(f.window, |_, window, cx| {
+        window.click("dev-name", cx);
+        window.press("secondary-b", cx);
+    })
+    .unwrap();
+    settle(cx, f.window);
+
+    assert!(
+        cx.update_window(f.window, |_, window, _| window
+            .try_find("sidebar")
+            .is_some())
+            .unwrap(),
+        "Ctrl+B from an input collapsed it"
+    );
+    assert!(cx.update(|cx| f.ui.read(cx).sidebar_open));
+}

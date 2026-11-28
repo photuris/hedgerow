@@ -34,6 +34,7 @@ use crate::views::{
     chat::Chat,
     contacts::{Contacts, ExportDialog},
     layers::LayerStack,
+    settings::Settings,
     sidebar::Sidebar,
 };
 
@@ -359,6 +360,8 @@ pub struct Ui {
     pub store: Store,
     /// The session actor.
     pub session: Session,
+    /// Multi-thread tokio runtime handle for background radio operations.
+    pub runtime: tokio::runtime::Handle,
     /// The configuration in force; the connection settings edit it.
     pub config: Config,
     /// Whether the app runs on the demo radio (UI-test mode).
@@ -436,6 +439,7 @@ impl Ui {
         Ui {
             store: boot.store.clone(),
             session,
+            runtime: boot.runtime.clone(),
             config: boot.config.clone(),
             ui_test: boot.fake.is_some(),
             state,
@@ -731,7 +735,6 @@ impl Ui {
     }
 
     /// Leaves the settings for the view they replaced.
-    #[allow(dead_code, reason = "used by settings view")]
     pub fn close_settings(&mut self, cx: &mut Context<Ui>) {
         self.view = self.before_settings.take().unwrap_or(View::None);
         cx.notify();
@@ -906,6 +909,9 @@ pub struct Shell {
     /// remounted whenever the key changes so drafts and local state belong to
     /// one node and one channel.
     chat: Option<(String, Entity<Chat>)>,
+    /// Settings view entity, mounted while [`View::Settings`] is active and
+    /// dropped when another view replaces it so drafts start fresh on reopen.
+    settings: Option<Entity<Settings>>,
     /// Contact card export dialog, mounted while [`Ui::exported`] is `Some`.
     export_dialog: Option<Entity<ExportDialog>>,
     /// Resizable split state shared with `h_resizable`.
@@ -975,6 +981,9 @@ impl Shell {
 
             (key, view)
         });
+        let settings = matches!(ui.read(cx).view, View::Settings(_)).then(|| {
+            cx.new(|cx| Settings::new(ui.clone(), layers.clone(), focus_handle.clone(), window, cx))
+        });
         let export_dialog =
             ui.read(cx).exported.clone().map(|uri| {
                 cx.new(|cx| ExportDialog::new(ui.clone(), layers.clone(), uri, window, cx))
@@ -991,6 +1000,7 @@ impl Shell {
             this.sync_sidebar(window, cx);
             this.sync_contacts(window, cx);
             this.sync_chat(window, cx);
+            this.sync_settings(window, cx);
             this.sync_export(window, cx);
             cx.notify();
         });
@@ -1121,6 +1131,7 @@ impl Shell {
             sidebar,
             contacts,
             chat,
+            settings,
             export_dialog,
             resizable,
             was_resizing: false,
@@ -1216,6 +1227,27 @@ impl Shell {
         }
     }
 
+    /// Keeps `self.settings` mounted while [`View::Settings`] is active and
+    /// drops it otherwise so unsaved drafts and confirmations start fresh on
+    /// reopen.
+    fn sync_settings(&mut self, window: &mut Window, cx: &mut Context<Shell>) {
+        if matches!(self.ui.read(cx).view, View::Settings(_)) {
+            if self.settings.is_none() {
+                self.settings = Some(cx.new(|cx| {
+                    Settings::new(
+                        self.ui.clone(),
+                        self.layers.clone(),
+                        self.focus_handle.clone(),
+                        window,
+                        cx,
+                    )
+                }));
+            }
+        } else if let Some(settings) = self.settings.take() {
+            settings.read(cx).clear_layers(cx);
+        }
+    }
+
     /// Keeps `self.export_dialog` mounted while [`Ui::exported`] is `Some` and
     /// restores focus via the layer stack when it closes.
     fn sync_export(&mut self, window: &mut Window, cx: &mut Context<Shell>) {
@@ -1261,6 +1293,7 @@ impl Render for Shell {
         self.sync_sidebar(window, cx);
         self.sync_contacts(window, cx);
         self.sync_chat(window, cx);
+        self.sync_settings(window, cx);
         self.sync_export(window, cx);
 
         let (view, node, opened_is_none, unread, sidebar_open, sidebar_width) = {
@@ -1347,7 +1380,10 @@ impl Render for Shell {
                 || div().flex_1().min_w_0().min_h_0().into_any_element(),
                 |(_, chat)| chat.clone().into_any_element(),
             ),
-            View::Settings(_) => div().flex_1().min_w_0().min_h_0().into_any_element(),
+            View::Settings(_) => self.settings.clone().map_or_else(
+                || div().flex_1().min_w_0().min_h_0().into_any_element(),
+                IntoElement::into_any_element,
+            ),
         };
         let main_pane = div()
             .id("main")
@@ -1438,6 +1474,13 @@ impl Render for Shell {
             .on_action(cx.listener(|this, _: &OpenSettings, _, cx| {
                 this.ui
                     .update(cx, |ui, cx| ui.run_shortcut(Shortcut::OpenSettings, cx));
+            }))
+            .on_action(cx.listener(|this, _: &Close, _, cx| {
+                if matches!(this.ui.read(cx).view, View::Settings(_)) {
+                    this.ui.update(cx, |ui, cx| ui.close_settings(cx));
+                } else {
+                    cx.propagate();
+                }
             }))
             .relative()
             .size_full()

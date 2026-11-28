@@ -65,7 +65,6 @@ impl<T> Pending<T> {
     }
 
     /// The current device, if the session is connected to this dialog's radio.
-    #[allow(dead_code, reason = "used by settings confirmation")]
     pub fn device(&self, state: &ConnState) -> Option<DeviceInfo> {
         match state {
             ConnState::Connected(device) if device.node_id == self.node => Some(device.clone()),
