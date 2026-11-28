@@ -1120,12 +1120,18 @@ impl Render for Shell {
         let reselected = matches!(&view, View::Thread(_)) && node.is_some() && opened_is_none;
 
         if self.last_view_node.as_ref() != Some(&view_node) || reselected {
+            let expected = view_node.clone();
+
             self.last_view_node = Some(view_node);
 
             let ui = self.ui.clone();
 
             window.on_next_frame(move |_, cx| {
-                ui.update(cx, |ui, cx| ui.mark_open_read(cx));
+                ui.update(cx, |ui, cx| {
+                    if ui.view == expected.0 && ui.node == expected.1 {
+                        ui.mark_open_read(cx);
+                    }
+                });
             });
         }
 

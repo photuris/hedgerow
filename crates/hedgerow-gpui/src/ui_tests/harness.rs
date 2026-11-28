@@ -137,7 +137,7 @@ fn an_unrendered_selection_keeps_its_unread(cx: &mut TestAppContext) {
 
     assert!(before > 0);
     in_app(cx, &f, |ui, cx| ui.select(ThreadId::Channel(0), cx));
-    // Replace the requested thread with Contacts before drawing any thread frame.
+    // Replace the requested thread with Contacts before next-frame callbacks run.
     in_app(cx, &f, |ui, cx| {
         ui.view = View::Contacts;
         cx.notify();
@@ -160,7 +160,7 @@ fn the_opening_read_waits_for_the_first_frame(cx: &mut TestAppContext) {
     let node = device(cx, &f).node_id;
 
     in_app(cx, &f, |ui, cx| ui.select(ThreadId::Channel(0), cx));
-    // No frame or executor pump has run since selecting the thread.
+    // Next-frame callbacks have not run yet since selecting the thread.
     let id = in_app(cx, &f, |ui, cx| {
         let id = ui
             .store
@@ -201,6 +201,56 @@ fn the_opening_read_waits_for_the_first_frame(cx: &mut TestAppContext) {
         unread, 0,
         "row {id} arrived before the first thread snapshot and must be included in the opening read"
     );
+}
+
+#[gpui_kit::test]
+fn a_queued_opening_read_skips_a_newer_selection(cx: &mut TestAppContext) {
+    use gpui_kit::test::TestWindowExt as _;
+    use hedgerow_core::model::ThreadId;
+
+    use super::in_app;
+
+    let f = setup("contacts", cx);
+    let node = device(cx, &f).node_id;
+    let unread = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            f.ui.read(cx)
+                .store
+                .threads(&node)
+                .unwrap()
+                .into_iter()
+                .find(|t| t.thread == ThreadId::Channel(1))
+                .unwrap()
+                .unread
+        })
+    };
+    let before = unread(cx);
+
+    assert_eq!(before, 2);
+    in_app(cx, &f, |ui, cx| ui.select(ThreadId::Channel(0), cx));
+    // Paint channel 0, leaving its post-frame read pending.
+    cx.update_window(f.window, |_, window, cx| window.render_frame(cx))
+        .unwrap();
+    // One outer update prevents GPUI's test-only automatic draw between input and callback.
+    cx.update_window(f.window, |_, window, cx| {
+        f.ui.update(cx, |ui, cx| ui.select(ThreadId::Channel(1), cx));
+        let ran = window.simulate_next_frame(cx);
+        assert!(ran > 0);
+        let after =
+            f.ui.read(cx)
+                .store
+                .threads(&node)
+                .unwrap()
+                .into_iter()
+                .find(|t| t.thread == ThreadId::Channel(1))
+                .unwrap()
+                .unread;
+        assert_eq!(
+            after, before,
+            "channel 0's pending read must not consume unrendered channel 1"
+        );
+    })
+    .unwrap();
 }
 
 #[gpui_kit::test]
