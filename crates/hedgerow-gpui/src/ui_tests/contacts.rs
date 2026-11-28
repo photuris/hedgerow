@@ -9,7 +9,8 @@ use gpui_kit::{
 use hedgerow_core::session::{Command, ConnState};
 
 use super::{
-    Fixture, button, button_in, device, other_node, raw_click, settle, setup, wait_session,
+    Fixture, button, button_in, device, other_node, raw_click, settle, setup, texts_in,
+    wait_session,
 };
 use crate::app::View;
 use crate::views;
@@ -212,6 +213,14 @@ fn r2_contact_remove_opening_uses_displayed_node(cx: &mut TestAppContext) {
     })
     .unwrap();
 
+    assert!(
+        texts_in(cx, f.window, "toast")
+            .iter()
+            .any(|t| t == "The radio changed; action cancelled"),
+        "stale Remove click must paint the cancellation toast: {:?}",
+        texts_in(cx, f.window, "toast")
+    );
+
     if dialog_has_button(cx, &f, "Remove") {
         let confirm = button(cx, f.window, "Remove", true);
 
@@ -358,5 +367,57 @@ fn shortcuts_do_nothing_under_a_dialog(cx: &mut TestAppContext) {
             .unwrap(),
         Some(true),
         "the sidebar search box must not steal focus under an open dialog"
+    );
+
+    // Repeat with the sidebar collapsed so a leaked FocusSearch shortcut cannot
+    // hide behind an already-open sidebar.
+    cx.update_window(f.window, |_, window, cx| {
+        window.click("import-cancel", cx);
+    })
+    .unwrap();
+    settle(cx, f.window);
+
+    cx.update_window(f.window, |_, window, cx| {
+        window.click("hide-sidebar", cx);
+    })
+    .unwrap();
+    settle(cx, f.window);
+    assert!(
+        cx.update_window(f.window, |_, window, _| window
+            .try_find("sidebar")
+            .is_none())
+            .unwrap(),
+        "sidebar must be collapsed before reopening the import dialog"
+    );
+
+    let open = button(cx, f.window, "Import…", false);
+
+    click_snapshot(cx, &f, &open);
+    assert_eq!(
+        cx.update_window(f.window, |_, window, _| window.find("import-uri").focused())
+            .unwrap(),
+        Some(true),
+        "import-uri must have keyboard focus when the import dialog reopens"
+    );
+
+    cx.update_window(f.window, |_, window, cx| {
+        window.press("secondary-f", cx);
+    })
+    .unwrap();
+    settle(cx, f.window);
+
+    assert!(
+        cx.update_window(f.window, |_, window, _| {
+            window.try_find("layer-import").is_some()
+        })
+        .unwrap(),
+        "the import dialog layer must remain drawn"
+    );
+    assert!(
+        cx.update_window(f.window, |_, window, _| window
+            .try_find("sidebar")
+            .is_none())
+            .unwrap(),
+        "secondary-f must not open a collapsed sidebar under a dialog"
     );
 }
