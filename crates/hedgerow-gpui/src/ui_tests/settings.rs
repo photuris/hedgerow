@@ -554,3 +554,134 @@ fn ctrl_b_in_a_settings_input_leaves_the_sidebar_open(cx: &mut TestAppContext) {
     );
     assert!(cx.update(|cx| f.ui.read(cx).sidebar_open));
 }
+
+#[gpui_kit::test]
+fn a_device_report_leaves_a_focused_field_alone(cx: &mut TestAppContext) {
+    let f = setup("settings:device", cx);
+
+    cx.update_window(f.window, |_, window, cx| window.click("dev-name", cx))
+        .unwrap();
+    assert_eq!(
+        cx.update_window(f.window, |_, window, _| window.find("dev-name").focused())
+            .unwrap(),
+        Some(true)
+    );
+
+    let original = value_of(cx, f.window, "dev-name");
+    let mut report = device(cx, &f);
+
+    report.name = "Updated by report".into();
+    report.tx_power = 19;
+    in_app(cx, &f, |ui, cx| {
+        ui.apply_state(ConnState::Connected(report.clone()), cx);
+    });
+    settle(cx, f.window);
+
+    assert_eq!(
+        value_of(cx, f.window, "dev-name"),
+        original,
+        "a report refreshed the focused field"
+    );
+    assert_eq!(
+        value_of(cx, f.window, "dev-power"),
+        "19",
+        "an unfocused field still refreshes from the report"
+    );
+
+    let revert = button(cx, f.window, "Revert", false);
+
+    click_snapshot(cx, &f, &revert);
+    assert_eq!(
+        value_of(cx, f.window, "dev-name"),
+        "Updated by report",
+        "Revert is a replacement and writes the field"
+    );
+}
+
+#[gpui_kit::test]
+fn an_older_report_callback_keeps_a_newer_confirmation(cx: &mut TestAppContext) {
+    let f = setup("settings:device", cx);
+
+    replace_input(cx, &f, "dev-power", "18");
+
+    let mut report = device(cx, &f);
+
+    report.radio_freq = 915_000;
+    cx.update_window(f.window, |_, window, cx| {
+        f.ui.update(cx, |ui, cx| {
+            ui.apply_state(ConnState::Connected(report), cx);
+        });
+        window.render_frame(cx);
+
+        let pos = window.find("dev-apply").bounds().center();
+        let modifiers = window.modifiers();
+
+        window.dispatch_event(
+            MouseMoveEvent {
+                position: pos,
+                pressed_button: None,
+                modifiers,
+            }
+            .to_platform_input(),
+            cx,
+        );
+        window.dispatch_event(
+            MouseDownEvent {
+                button: MouseButton::Left,
+                position: pos,
+                modifiers,
+                click_count: 1,
+                first_mouse: false,
+            }
+            .to_platform_input(),
+            cx,
+        );
+        window.dispatch_event(
+            MouseUpEvent {
+                button: MouseButton::Left,
+                position: pos,
+                modifiers,
+                click_count: 1,
+            }
+            .to_platform_input(),
+            cx,
+        );
+        window.render_frame(cx);
+
+        assert!(
+            window.try_find("dialog-confirm").is_some(),
+            "new confirmation must be open before callback delivery"
+        );
+        assert!(window.simulate_next_frame(cx) > 0);
+        window.render_frame(cx);
+        assert!(
+            window.try_find("dialog-confirm").is_some(),
+            "an earlier report callback closed the newly opened valid confirmation"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn returning_to_the_device_tab_starts_a_new_form(cx: &mut TestAppContext) {
+    let f = setup("settings:device", cx);
+
+    replace_input(cx, &f, "dev-power", "17");
+    cx.update_window(f.window, |_, window, cx| {
+        window.click(crate::views::keyed_id("settings-tab", "Connection"), cx);
+    })
+    .unwrap();
+    settle(cx, f.window);
+    assert_eq!(value_of(cx, f.window, "ble-device"), "");
+
+    cx.update_window(f.window, |_, window, cx| {
+        window.click(crate::views::keyed_id("settings-tab", "Device"), cx);
+    })
+    .unwrap();
+    settle(cx, f.window);
+    assert_eq!(
+        value_of(cx, f.window, "dev-power"),
+        "20",
+        "returning to Device kept the earlier draft"
+    );
+}

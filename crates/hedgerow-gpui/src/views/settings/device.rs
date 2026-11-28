@@ -1,7 +1,7 @@
 //! The Device tab: what the radio reports, and the form that changes it.
 
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Entity, FocusHandle, FontWeight,
+    AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Focusable as _, FontWeight,
     InteractiveElement as _, IntoElement, ParentElement as _, Render, Styled as _, Subscription,
     TestSupportExt as _, Window,
     component::{
@@ -733,6 +733,81 @@ impl DeviceView {
         self.form = target;
     }
 
+    /// Refreshes the form's state and unfocused kit fields from a newer radio
+    /// report `target`. Any text field holding keyboard focus is left untouched
+    /// so text under the user's cursor or active IME composition is preserved.
+    fn refresh_form_values(
+        &mut self,
+        target: DeviceSettings,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let power = target.tx_power.to_string();
+        let freq = freq_to_mhz(target.radio_freq);
+        let name_focused = self.name_input.focus_handle(cx).is_focused(window);
+        let power_focused = self.power_input.focus_handle(cx).is_focused(window);
+        let freq_focused = self.freq_input.focus_handle(cx).is_focused(window);
+
+        if !name_focused {
+            self.name_sync
+                .set_value(&self.name_input, target.name.clone(), window, cx);
+        }
+
+        if !power_focused {
+            self.power_sync
+                .set_value(&self.power_input, power.clone(), window, cx);
+        }
+
+        if !freq_focused {
+            self.freq_sync
+                .set_value(&self.freq_input, freq.clone(), window, cx);
+        }
+
+        let next_bw_values = bandwidth_values(target.radio_bw);
+
+        if next_bw_values != self.bw_values {
+            let items = bandwidth_options(&next_bw_values);
+
+            self.bw_values = next_bw_values;
+            self.bw_select
+                .update(cx, |select, cx| select.set_items(items, window, cx));
+        }
+
+        self.bw_select.update(cx, |select, cx| {
+            select.set_selected_value(&target.radio_bw, window, cx);
+        });
+        self.sf_select.update(cx, |select, cx| {
+            select.set_selected_value(&target.sf, window, cx);
+        });
+        self.cr_select.update(cx, |select, cx| {
+            select.set_selected_value(&target.cr, window, cx);
+        });
+        self.loc_select.update(cx, |select, cx| {
+            select.set_selected_value(&target.adv_loc_policy, window, cx);
+        });
+
+        let kept_name = if name_focused {
+            self.name_input.read(cx).value().to_string()
+        } else {
+            target.name
+        };
+
+        self.power = if power_focused {
+            self.power_input.read(cx).value().to_string()
+        } else {
+            power
+        };
+        self.freq = if freq_focused {
+            self.freq_input.read(cx).value().to_string()
+        } else {
+            freq
+        };
+        self.form = DeviceSettings {
+            name: kept_name,
+            ..target
+        };
+    }
+
     /// Builds an [`ApplyPlan`] from the live connected device and the current
     /// field entities, then opens the confirmation layer.
     fn open_apply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -851,16 +926,29 @@ impl Render for DeviceView {
                         return;
                     }
 
-                    this.close_pending(window, cx);
+                    if this
+                        .pending
+                        .as_ref()
+                        .is_some_and(|pending| pending.action.from != latest)
+                    {
+                        this.close_pending(window, cx);
+                    }
 
+                    let live_name = this.name_input.read(cx).value().to_string();
+                    let live_power = this.power_input.read(cx).value().to_string();
+                    let live_freq = this.freq_input.read(cx).value().to_string();
+                    let live_form = DeviceSettings {
+                        name: live_name,
+                        ..this.form.clone()
+                    };
                     let clean =
-                        form_settings(&this.form, &this.power, &this.freq) == Ok(this.base.clone());
+                        form_settings(&live_form, &live_power, &live_freq) == Ok(this.base.clone());
 
                     this.base = latest.clone();
                     this.info = live;
 
                     if clean {
-                        this.apply_form_values(latest, window, cx);
+                        this.refresh_form_values(latest, window, cx);
                     }
 
                     cx.notify();
