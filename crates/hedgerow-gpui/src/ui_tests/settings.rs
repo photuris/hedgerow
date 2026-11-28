@@ -685,3 +685,85 @@ fn returning_to_the_device_tab_starts_a_new_form(cx: &mut TestAppContext) {
         "returning to Device kept the earlier draft"
     );
 }
+
+#[gpui_kit::test]
+fn a_clean_skipped_field_catches_up_when_it_loses_the_focus(cx: &mut TestAppContext) {
+    let f = setup("settings:device", cx);
+
+    cx.update_window(f.window, |_, window, cx| window.click("dev-name", cx))
+        .unwrap();
+    assert_eq!(
+        cx.update_window(f.window, |_, window, _| window.find("dev-name").focused())
+            .unwrap(),
+        Some(true)
+    );
+
+    let mut report = device(cx, &f);
+
+    report.name = "Fresh name".into();
+    report.tx_power = 19;
+    report.radio_freq = 915_125;
+    in_app(cx, &f, |ui, cx| {
+        ui.apply_state(ConnState::Connected(report.clone()), cx);
+    });
+    settle(cx, f.window);
+
+    assert_eq!(value_of(cx, f.window, "dev-name"), "Demo Node");
+    assert_eq!(value_of(cx, f.window, "dev-power"), "19");
+    assert_eq!(value_of(cx, f.window, "dev-freq"), "915.125");
+    assert_eq!(
+        button(cx, f.window, "Apply", false).disabled(),
+        Some(true),
+        "an untouched skipped field must not enable Apply"
+    );
+
+    cx.update_window(f.window, |_, window, cx| window.click("dev-power", cx))
+        .unwrap();
+    settle(cx, f.window);
+    assert_eq!(
+        cx.update_window(f.window, |_, window, _| window.find("dev-name").focused())
+            .unwrap(),
+        Some(false)
+    );
+    assert_eq!(
+        value_of(cx, f.window, "dev-name"),
+        "Fresh name",
+        "an untouched skipped field must catch up to the latest report on blur"
+    );
+    assert_eq!(
+        button(cx, f.window, "Apply", false).disabled(),
+        Some(true),
+        "Apply must stay disabled after blur catch-up"
+    );
+
+    report.name = "Second name".into();
+    report.tx_power = 18;
+    report.radio_freq = 915_250;
+    in_app(cx, &f, |ui, cx| {
+        ui.apply_state(ConnState::Connected(report), cx);
+    });
+    settle(cx, f.window);
+
+    assert_eq!(
+        value_of(cx, f.window, "dev-name"),
+        "Second name",
+        "a subsequent clean report must still refresh the form"
+    );
+    assert_eq!(value_of(cx, f.window, "dev-freq"), "915.25");
+    assert_eq!(value_of(cx, f.window, "dev-power"), "19");
+
+    cx.update_window(f.window, |_, window, cx| window.click("dev-name", cx))
+        .unwrap();
+    settle(cx, f.window);
+    assert_eq!(
+        cx.update_window(f.window, |_, window, _| window.find("dev-power").focused())
+            .unwrap(),
+        Some(false)
+    );
+    assert_eq!(
+        value_of(cx, f.window, "dev-power"),
+        "18",
+        "the newly focused skipped field must also catch up on blur"
+    );
+    assert_eq!(button(cx, f.window, "Apply", false).disabled(), Some(true));
+}
