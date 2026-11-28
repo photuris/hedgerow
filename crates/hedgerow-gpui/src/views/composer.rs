@@ -17,7 +17,7 @@ use hedgerow_core::model::{DeviceInfo, ThreadId};
 use hedgerow_core::session::{Command, ConnState, Guard};
 use hedgerow_core::text;
 
-use crate::app::{ChatTarget, Ui};
+use crate::app::{ChatTarget, Ui, View};
 use crate::views::{
     self,
     input::{Ownership, ValueSync},
@@ -129,7 +129,8 @@ pub struct Composer {
 
 impl Composer {
     /// Creates a fresh composer bound to `target` and focuses its textarea on
-    /// mount unless an input layer is above it.
+    /// mount unless an input layer is above it or the active chat target has
+    /// changed.
     pub fn new(
         ui: Entity<Ui>,
         layers: LayerStack,
@@ -155,9 +156,20 @@ impl Composer {
                 .placeholder(placeholder)
         });
         let mounted = input.downgrade();
+        let focus_ui = ui.clone();
+        let focus_target = target.clone();
 
         window.on_next_frame(move |window, cx| {
+            let current = {
+                let ui = focus_ui.read(cx);
+
+                ui.view == View::Thread(focus_target.thread.clone())
+                    && ChatTarget::of(&ui.store, ui.node.clone(), focus_target.thread.clone())
+                        == focus_target
+            };
+
             if layers.top().is_none()
+                && current
                 && let Some(input) = mounted.upgrade()
             {
                 input.update(cx, |state, cx| state.focus(window, cx));

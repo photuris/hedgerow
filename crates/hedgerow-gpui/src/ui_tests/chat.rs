@@ -7,8 +7,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use gpui_kit::{
-    AppContext as _, ElementId, Entity, EntityInputHandler as _, InputEvent as _, KeyDownEvent,
-    KeyUpEvent, Keystroke, Role, TestAppContext,
+    AppContext as _, ElementId, Entity, EntityInputHandler as _, Focusable as _, InputEvent as _,
+    KeyDownEvent, KeyUpEvent, Keystroke, Role, TestAppContext,
     component::input::TextareaState,
     px,
     test::{TestQueryExt as _, TestWindowExt as _},
@@ -935,4 +935,36 @@ fn a_draft_does_not_cross_nodes_that_share_a_channel_secret(cx: &mut TestAppCont
 
     assert_eq!(device(cx, &f).node_id, other_node());
     assert_eq!(value_of(cx, f.window, "composer"), "");
+}
+
+#[gpui_kit::test]
+fn a_queued_composer_focus_skips_a_newer_selection(cx: &mut TestAppContext) {
+    let f = setup("contacts", cx);
+
+    in_app(cx, &f, |ui, cx| ui.select(ThreadId::Channel(0), cx));
+    cx.update_window(f.window, |_, window, cx| window.render_frame(cx))
+        .unwrap();
+
+    let old = cx.update(|cx| {
+        f.shell
+            .read(cx)
+            .composer_input(cx)
+            .unwrap()
+            .read(cx)
+            .focus_handle(cx)
+    });
+
+    cx.update_window(f.window, |_, window, cx| {
+        assert!(
+            !old.is_focused(window),
+            "the mount request is still pending"
+        );
+        f.ui.update(cx, |ui, cx| ui.select(ThreadId::Channel(1), cx));
+        assert!(window.simulate_next_frame(cx) > 0);
+        assert!(
+            !old.is_focused(window),
+            "channel 0's queued callback focused the stale composer after channel 1 was selected"
+        );
+    })
+    .unwrap();
 }
