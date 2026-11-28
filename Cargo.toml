@@ -9,9 +9,7 @@ version = "0.2.0"
 license = "MIT"
 
 [workspace.dependencies]
-arboard = { version = "3", features = ["wayland-data-control"] }
 chrono = "0.4"
-dioxus = { version = "0.7", features = ["desktop"] }
 dirs = "7"
 futures = "0.3"
 getrandom = "0.3"

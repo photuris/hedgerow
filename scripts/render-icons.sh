@@ -37,10 +37,7 @@ done
 mkdir -p "$hicolor/scalable/apps"
 cp "$src/hedgerow.svg" "$hicolor/scalable/apps/hedgerow.svg"
 
-# 2. Runtime window icon.
-render "$src/hedgerow.svg" 256 crates/hedgerow-gui/assets/icon-256.png
-
-# 3. Windows .ico: small glyph at 16/24/32, Fluent master at 48/64/256.
+# 2. Windows .ico: small glyph at 16/24/32, Fluent master at 48/64/256.
 ico=()
 for n in 16 24 32; do
     render "$src/hedgerow-small.svg" "$n" "$tmp/win-$n.png"
@@ -53,7 +50,7 @@ done
 mkdir -p packaging/windows
 magick "${ico[@]}" packaging/windows/hedgerow.ico
 
-# 4. macOS .icns: the Big Sur plate is drawn at every size, so every size
+# 3. macOS .icns: the Big Sur plate is drawn at every size, so every size
 # comes from the macOS master. iconutil only exists on macOS.
 if [[ "$(uname -s)" == "Darwin" ]] && command -v iconutil >/dev/null; then
     set_dir="$tmp/Hedgerow.iconset"
@@ -67,7 +64,7 @@ else
     echo "skipping macOS .icns (needs iconutil on macOS)"
 fi
 
-# 5. Contact sheet: rows are Linux, small, Windows, macOS; columns are sizes.
+# 4. Contact sheet: rows are Linux, small, Windows, macOS; columns are sizes.
 # The white panel sits above the #1E1E2E panel. Not committed.
 if [[ -n "$preview" ]]; then
     sizes=(16 32 48 128 256)

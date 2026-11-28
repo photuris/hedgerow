@@ -1,4 +1,4 @@
-//! `hedgerow-gpui`: GPUI Kit desktop client over `hedgerow_core`.
+//! `hedgerow`: GPUI Kit desktop client over `hedgerow_core`.
 
 mod app;
 mod format;

@@ -1,7 +1,7 @@
 # Hedgerow
 
 A desktop chat client for [MeshCore](https://meshcore.co.uk) companion
-radios. It's written in Rust, with a Dioxus 0.7 desktop GUI. A hedgerow is
+radios. It's written in Rust, with a GPUI Kit desktop GUI. A hedgerow is
 a living mesh strung between fields.
 
 ![Hedgerow showing the Public channel, with channels and direct messages in the sidebar](docs/screenshot.png)
@@ -66,7 +66,7 @@ servers, repeater administration, and telemetry are not in it yet.
 | Path | What it is |
 |---|---|
 | `crates/hedgerow-core` | All logic: config, SQLite store, radio wrapper (real and fake), session actor, demo fixtures. |
-| `crates/hedgerow-gui` | The `hedgerow` binary: a Dioxus desktop view over the core. |
+| `crates/hedgerow-gui` | The `hedgerow` binary: a GPUI Kit desktop view over the core. |
 | `assets/icon` | The SVG icon masters. |
 | `packaging/` | Generated icons (Linux, macOS, Windows), the Linux launcher entry, and the Arch `PKGBUILD`. |
 | `scripts/render-icons.sh` | Renders the icons in `packaging/` from `assets/icon`. |
@@ -81,8 +81,8 @@ cargo test --workspace
 cargo run -p hedgerow-gui        # the app
 ```
 
-On Linux the GUI needs WebKitGTK 4.1, a Wayland or X11 session, and BlueZ
-for Bluetooth. No `dx` CLI is needed.
+On Linux the GUI needs a Vulkan or OpenGL driver, a Wayland or X11 session,
+and BlueZ for Bluetooth.
 
 ### macOS app bundle
 
@@ -116,8 +116,7 @@ installs the binary, the launcher entry, and the icons. Remove it with
 **macOS.** Run `./scripts/bundle-macos.sh` (see above). The bundle carries
 `Hedgerow.icns`, so Finder and the Dock show the Hedgerow icon.
 
-**Windows.** There is no installer yet. The window shows the icon at
-runtime, but the taskbar may not. Notifications still appear under
+**Windows.** There is no installer yet. Notifications still appear under
 PowerShell's name. `packaging/windows/hedgerow.ico` is ready for an
 installer.
 
@@ -179,7 +178,6 @@ checks:
 | Variable | Effect |
 |---|---|
 | `HEDGEROW_EXIT_AFTER_MS=<n>` | Exit with code 0 after n milliseconds. |
-| `HEDGEROW_DUMP_TEXT=<path>` | Before that exit, write the page text to `<path>` and the main view's text to `<path>.main`. |
 | `HEDGEROW_START_VIEW=<view>` | Open `thread:channel:<idx>`, `thread:contact:<prefix>`, `contacts`, or `settings:<connection\|device\|channels>`. |
 
 `scripts/screenshot.sh [view] [out.png]` retakes `docs/screenshot.png` in this

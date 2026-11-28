@@ -1,11 +1,11 @@
 [package]
-name = "hedgerow-gpui"
+name = "hedgerow-gui"
 edition.workspace = true
 version.workspace = true
 license.workspace = true
 
 [[bin]]
-name = "hedgerow-gpui"
+name = "hedgerow"
 path = "src/main.rs"
 
 [lints]

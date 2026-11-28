@@ -5,8 +5,10 @@ Read `README.md` first. This file holds what the code does not say.
 ## Shape
 
 - Rust workspace, edition 2024. `hedgerow-core` holds all logic. `hedgerow-gui`
-  is a view: it sends `session::Command`s and re-reads the `Store` when the
-  session broadcasts `Update::StoreChanged`. The GUI never talks to the radio.
+  is a GPUI Kit view (built by the `gpui-desktop-apps` skill), with a tokio
+  runtime beside GPUI for the session: it sends `session::Command`s and
+  re-reads the `Store` when the session broadcasts `Update::StoreChanged`. The
+  GUI never talks to the radio.
 - `radio::Radio` is an enum: `Mesh` wraps `meshcore_rs::MeshCore`, `Fake` is an
   in-memory radio for tests and UI test mode. `meshcore-rs` has no public
   constructor for a custom transport, so the fake sits at this enum.
@@ -27,8 +29,8 @@ Read `README.md` first. This file holds what the code does not say.
   reads. The owner's radio settings must not change by accident.
 - **Never drive the desktop session.** No `hyprctl`, `wtype`, `ydotool`, cursor
   or focus tools. An agent's `hyprctl repl` call crashed the owner's Hyprland
-  once. Test UI behavior with headless Dioxus VDOM tests
-  (`crates/hedgerow-gui/src/ui_tests.rs`).
+  once. Test UI behavior with headless GPUI tests (`#[gpui_kit::test]` in
+  `crates/hedgerow-gui/src/ui_tests/`).
 - The store is history, not a cache. Messages pulled off the radio queue exist
   nowhere else. Schema changes migrate forward. Never drop tables.
 - Everything in the store is scoped by node id, the radio's 64-hex public key.
@@ -52,9 +54,12 @@ Read `README.md` first. This file holds what the code does not say.
   not lint them.
 - `std::env::set_var` only in a synchronous `main`. Tests use the `_at` and
   `open_memory` entry points.
-- Dioxus 0.7: `document::Style` inserts once, so dynamic CSS goes in a plain
-  `style {}` element. Create signals in the scope that uses them. Event
-  handlers must read signals at event time, not values captured at render.
+- GPUI Kit: text fields forward through `views/input.rs` and are written from
+  state only for a replacement or a refresh while unfocused; the shell's focus
+  net (`views/layers.rs`) keeps focus inside the topmost open layer or the
+  shell; layers are drawn by the shell with the `Modal` key context on dialog
+  cards; tokio futures run on the tokio runtime handle, and GUI delays run on
+  GPUI timers.
 
 ## Checks before claiming done
 
