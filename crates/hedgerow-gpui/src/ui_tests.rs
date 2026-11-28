@@ -1,0 +1,341 @@
+//! Headless UI test harness: opens views in a GPUI Kit test window, bridges
+//! real-time tokio session updates and the GPUI test clock, and inspects
+//! painted texts and accessibility state.
+
+#![allow(dead_code, reason = "harness helpers shared across UI test modules")]
+
+mod harness;
+
+use std::time::{Duration, Instant};
+
+use gpui_kit::{
+    AnyWindowHandle, App, AppContext as _, Bounds, ElementId, Entity, EntityInputHandler, Global,
+    InputEvent as _, KeyDownEvent, KeyUpEvent, Keystroke, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Point, Render, Role, TestAppContext, Window, WindowBounds,
+    WindowOptions,
+    base::test_support::{self, TextSnapshot},
+    px, size,
+    test::{ElementSnapshot, TestQueryExt as _, TestWindowExt as _},
+};
+
+/// Real-time timeout for waiting on asynchronous session effects.
+const WAIT: Duration = Duration::from_secs(10);
+
+/// Number of real-time polling rounds performed by [`settle`].
+const SETTLE_ROUNDS: usize = 12;
+
+/// Sleep duration between real-time polling rounds.
+const POLL_STEP: Duration = Duration::from_millis(10);
+
+/// Marker global tracking whether `gpui_kit::init` has run on a
+/// [`TestAppContext`].
+struct HarnessInit;
+
+impl Global for HarnessInit {}
+
+/// Initializes GPUI Kit once per [`TestAppContext`].
+fn init_harness(cx: &mut App) {
+    if !cx.has_global::<HarnessInit>() {
+        gpui_kit::init(cx);
+        cx.set_global(HarnessInit);
+    }
+}
+
+/// Opens `build` in a 1200×800 headless test window and renders its initial
+/// frame.
+fn open_test_window<V: Render>(
+    cx: &mut TestAppContext,
+    build: impl FnOnce(&mut Window, &mut App) -> Entity<V>,
+) -> (AnyWindowHandle, Entity<V>) {
+    let (w, view) = cx.update(|cx| {
+        init_harness(cx);
+
+        let bounds = Bounds {
+            origin: Point::default(),
+            size: size(px(1200.), px(800.)),
+        };
+
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                ..WindowOptions::default()
+            },
+            cx,
+            build,
+        )
+        .expect("open test window")
+    });
+
+    cx.run_until_parked();
+    cx.update_window(w, |_, window, cx| window.render_frame(cx))
+        .expect("render initial test frame");
+
+    (w, view)
+}
+
+/// Lets asynchronous session work settle in real time: twelve rounds of a
+/// 10 ms real sleep, draining parked tasks, and rendering a frame on `w`.
+fn settle(cx: &mut TestAppContext, w: AnyWindowHandle) {
+    for _ in 0..SETTLE_ROUNDS {
+        std::thread::sleep(POLL_STEP);
+        cx.run_until_parked();
+        cx.update_window(w, |_, window, cx| window.render_frame(cx))
+            .expect("render settled frame");
+    }
+}
+
+/// Pumps the foreground executor and renders frames in real time until `pred`
+/// holds for `w`, or panics after [`WAIT`].
+fn wait_until(
+    cx: &mut TestAppContext,
+    w: AnyWindowHandle,
+    mut pred: impl FnMut(&mut Window) -> bool,
+) {
+    let deadline = Instant::now() + WAIT;
+
+    loop {
+        cx.run_until_parked();
+
+        let ready = cx
+            .update_window(w, |_, window, cx| {
+                window.render_frame(cx);
+                pred(window)
+            })
+            .expect("wait_until: test window closed");
+
+        if ready {
+            return;
+        }
+
+        assert!(
+            Instant::now() < deadline,
+            "condition not met within {WAIT:?}"
+        );
+
+        std::thread::sleep(POLL_STEP);
+    }
+}
+
+/// Advances the GPUI test clock by `d`, drains parked tasks, and renders a
+/// fresh frame on `w`.
+fn advance(cx: &mut TestAppContext, w: AnyWindowHandle, d: Duration) {
+    cx.executor().advance_clock(d);
+    cx.run_until_parked();
+    cx.update_window(w, |_, window, cx| window.render_frame(cx))
+        .expect("render frame after clock advance");
+}
+
+/// Every text recorded in the last frame of `w` (visible or clipped), in paint
+/// order.
+fn page(cx: &mut TestAppContext, w: AnyWindowHandle) -> Vec<String> {
+    cx.update_window(w, |_, window, _| {
+        test_support::texts(window)
+            .into_iter()
+            .map(|t| t.text().to_string())
+            .collect()
+    })
+    .expect("read painted texts")
+}
+
+/// Every visible text recorded in the last frame of `w`, in paint order.
+fn visible_page(cx: &mut TestAppContext, w: AnyWindowHandle) -> Vec<String> {
+    cx.update_window(w, |_, window, _| {
+        test_support::texts(window)
+            .into_iter()
+            .filter(TextSnapshot::visible)
+            .map(|t| t.text().to_string())
+            .collect()
+    })
+    .expect("read visible painted texts")
+}
+
+/// Every text of [`page`] whose element path contains `id`, in paint order.
+fn texts_in(cx: &mut TestAppContext, w: AnyWindowHandle, id: impl Into<ElementId>) -> Vec<String> {
+    let id = id.into();
+
+    cx.update_window(w, |_, window, _| {
+        test_support::texts(window)
+            .into_iter()
+            .filter(|t| t.path().contains(&id))
+            .map(|t| t.text().to_string())
+            .collect()
+    })
+    .expect("read texts in element")
+}
+
+/// All recorded texts inside `main`, joined with `"\n"`.
+fn main_text(cx: &mut TestAppContext, w: AnyWindowHandle) -> String {
+    texts_in(cx, w, "main").join("\n")
+}
+
+/// Whether any recorded text of [`page`] equals `text`.
+fn has_text(cx: &mut TestAppContext, w: AnyWindowHandle, text: &str) -> bool {
+    page(cx, w).iter().any(|t| t == text)
+}
+
+/// The unique button labelled `label`, inside a `dialog` card when `dialog` is
+/// `true` and outside one when `false`. Panics on 0 or 2+ matches.
+fn button(
+    cx: &mut TestAppContext,
+    w: AnyWindowHandle,
+    label: &str,
+    dialog: bool,
+) -> ElementSnapshot {
+    let dialog_id = ElementId::from("dialog");
+
+    cx.update_window(w, |_, window, _| {
+        let mut matches: Vec<ElementSnapshot> = window
+            .find_all_by_role(Role::Button)
+            .into_iter()
+            .filter(|el| el.label() == Some(label) && el.path().contains(&dialog_id) == dialog)
+            .collect();
+
+        assert_eq!(
+            matches.len(),
+            1,
+            "expected one button labelled {label:?} (dialog: {dialog}), found {}",
+            matches.len()
+        );
+        matches.pop().expect("match count checked above")
+    })
+    .expect("query buttons")
+}
+
+/// The unique button labelled `label` inside the element scope `scope`.
+/// Panics on 0 or 2+ matches.
+fn button_in(
+    cx: &mut TestAppContext,
+    w: AnyWindowHandle,
+    scope: impl Into<ElementId>,
+    label: &str,
+) -> ElementSnapshot {
+    let scope = scope.into();
+
+    cx.update_window(w, |_, window, _| {
+        let mut matches: Vec<ElementSnapshot> = window
+            .within(scope.clone())
+            .find_all_by_role(Role::Button)
+            .into_iter()
+            .filter(|el| el.label() == Some(label))
+            .collect();
+
+        assert_eq!(
+            matches.len(),
+            1,
+            "expected one button labelled {label:?} in scope {scope:?}, found {}",
+            matches.len()
+        );
+        matches.pop().expect("match count checked above")
+    })
+    .expect("query buttons in scope")
+}
+
+/// The accessibility value of the field with element id `id`.
+fn value_of(cx: &mut TestAppContext, w: AnyWindowHandle, id: impl Into<ElementId>) -> String {
+    let id = id.into();
+
+    cx.update_window(w, |_, window, _| {
+        window.find(id).value().unwrap_or_default().to_string()
+    })
+    .expect("read input value")
+}
+
+/// Dispatches a left click at the center of `id` on the frame already drawn in
+/// `w`, with no frame rendered or tasks pumped before or between events.
+fn raw_click(cx: &mut TestAppContext, w: AnyWindowHandle, id: impl Into<ElementId>) {
+    let id = id.into();
+
+    cx.update_window(w, |_, window, cx| {
+        let target = window.find(id);
+
+        assert!(
+            target.visible(),
+            "raw_click target {:?} is not visible",
+            target.path()
+        );
+
+        let position = target.bounds().center();
+        let modifiers = window.modifiers();
+
+        window.dispatch_event(
+            MouseMoveEvent {
+                position,
+                pressed_button: None,
+                modifiers,
+            }
+            .to_platform_input(),
+            cx,
+        );
+        window.dispatch_event(
+            MouseDownEvent {
+                button: MouseButton::Left,
+                position,
+                modifiers,
+                click_count: 1,
+                first_mouse: false,
+            }
+            .to_platform_input(),
+            cx,
+        );
+        window.dispatch_event(
+            MouseUpEvent {
+                button: MouseButton::Left,
+                position,
+                modifiers,
+                click_count: 1,
+            }
+            .to_platform_input(),
+            cx,
+        );
+    })
+    .expect("raw_click");
+}
+
+/// Dispatches each keystroke in `keys` on the frame already drawn in `w`, with
+/// no frame rendered or tasks pumped before or between keystrokes.
+fn raw_keys(cx: &mut TestAppContext, w: AnyWindowHandle, keys: &[&str]) {
+    cx.update_window(w, |_, window, cx| {
+        for key in keys {
+            let key = Keystroke::parse_with_os(key, cx.platform_info().os)
+                .unwrap_or_else(|error| panic!("invalid test keystroke: {error}"));
+            let key = if matches!(key.key.as_str(), "enter" | "tab") {
+                window.dispatch_event(
+                    KeyDownEvent {
+                        keystroke: key.clone(),
+                        is_held: false,
+                        prefer_character_input: false,
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+                key
+            } else {
+                let key = key.with_simulated_ime();
+
+                window.dispatch_keystroke(key.clone(), cx);
+                key
+            };
+
+            window.dispatch_event(KeyUpEvent { keystroke: key }.to_platform_input(), cx);
+        }
+    })
+    .expect("raw_keys");
+}
+
+/// Replaces the entire text of `entity` through its production
+/// [`EntityInputHandler`] on `w`, without rendering a frame or pumping tasks.
+fn raw_text<E: EntityInputHandler + 'static>(
+    cx: &mut TestAppContext,
+    w: AnyWindowHandle,
+    entity: &Entity<E>,
+    text: &str,
+) {
+    cx.update_window(w, |_, window, cx| {
+        entity.update(cx, |state, cx| {
+            let len = state.text_length_utf16(window, cx).unwrap_or(0);
+
+            state.replace_text_in_range(Some(0..len), text, window, cx);
+        });
+    })
+    .expect("raw_text");
+}

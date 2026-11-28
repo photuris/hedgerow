@@ -15,6 +15,7 @@ dioxus = { version = "0.7", features = ["desktop"] }
 dirs = "7"
 futures = "0.3"
 getrandom = "0.3"
+gpui-kit = "0.11"
 meshcore-rs = "=0.2.0"
 notify = "8"
 notify-rust = "4.18"
