@@ -543,3 +543,80 @@ fn r2_channel_remove_opening_uses_displayed_node(cx: &mut TestAppContext) {
         f.fake.state().calls
     );
 }
+
+/// A slot occupied by an earlier queued actor command must survive Add.
+#[gpui_kit::test]
+fn add_refuses_a_slot_claimed_before_delivery(cx: &mut TestAppContext) {
+    let f = setup("settings:channels", cx);
+
+    replace_input(cx, &f, "new-name", "late-add");
+    settle(cx, f.window);
+
+    let occupant = hedgerow_core::model::Channel {
+        idx: 3,
+        name: "Earlier occupant".into(),
+        secret: [99; 16],
+    };
+    // Hold the fake while queuing both commands, so the earlier write cannot
+    // update the store before the form chooses its empty slot.
+    let locked = f.fake.state();
+
+    assert!(!locked.channels.iter().any(|c| c.idx == 3));
+    f.session.send(Command::SetChannel(occupant.clone()));
+    raw_click(cx, f.window, "channel-add");
+    drop(locked);
+    settle(cx, f.window);
+
+    assert_eq!(
+        f.fake.state().channels.iter().find(|c| c.idx == 3),
+        Some(&occupant),
+        "Add overwrote a slot claimed by a command queued before it"
+    );
+    assert_eq!(
+        f.fake
+            .state()
+            .calls
+            .iter()
+            .filter(|c| *c == "set_channel:3")
+            .count(),
+        1
+    );
+}
+
+/// Leaving and reopening Channels starts a fresh form, on the same node too.
+#[gpui_kit::test]
+fn reopening_channels_starts_a_fresh_form(cx: &mut TestAppContext) {
+    let f = setup("settings:channels", cx);
+
+    choose_select(cx, &f, "new-kind", 1, "Private");
+    replace_input(cx, &f, "new-name", "Unfinished private");
+    replace_input(cx, &f, "new-key", "invalid");
+
+    let add = button(cx, f.window, "Add", false);
+
+    click_snapshot(cx, &f, &add);
+    assert!(has_text(cx, f.window, "The key must be 32 hex characters"));
+
+    cx.update_window(f.window, |_, w, cx| {
+        w.click(crate::views::keyed_id("settings-tab", "Device"), cx);
+    })
+    .unwrap();
+    settle(cx, f.window);
+    assert!(has_text(cx, f.window, "TX power"));
+
+    cx.update_window(f.window, |_, w, cx| {
+        w.click(crate::views::keyed_id("settings-tab", "Channels"), cx);
+    })
+    .unwrap();
+    settle(cx, f.window);
+    assert_eq!(
+        value_of(cx, f.window, "new-name"),
+        "",
+        "an earlier opening's name survived"
+    );
+    assert_eq!(value_of(cx, f.window, "new-kind"), "Hashtag");
+    assert!(!has_text(cx, f.window, "The key must be 32 hex characters"));
+
+    choose_select(cx, &f, "new-kind", 1, "Private");
+    assert_eq!(value_of(cx, f.window, "new-key"), "");
+}
