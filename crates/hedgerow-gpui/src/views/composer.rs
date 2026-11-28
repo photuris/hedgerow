@@ -113,8 +113,6 @@ fn send_current(
 pub struct Composer {
     /// Shared application state.
     ui: Entity<Ui>,
-    /// Shared layer stack checked before taking focus.
-    layers: LayerStack,
     /// Thread, node, and channel secret this composer sends to.
     target: Target,
     /// Multi-line kit textarea state owning the draft text.
@@ -130,7 +128,8 @@ pub struct Composer {
 }
 
 impl Composer {
-    /// Creates a fresh composer bound to `target`.
+    /// Creates a fresh composer bound to `target` and focuses its textarea on
+    /// mount unless an input layer is above it.
     pub fn new(
         ui: Entity<Ui>,
         layers: LayerStack,
@@ -155,6 +154,16 @@ impl Composer {
                 .submit_on_enter(true)
                 .placeholder(placeholder)
         });
+        let mounted = input.downgrade();
+
+        window.on_next_frame(move |window, cx| {
+            if layers.top().is_none()
+                && let Some(input) = mounted.upgrade()
+            {
+                input.update(cx, |state, cx| state.focus(window, cx));
+            }
+        });
+
         let (input_sync, value_subs) = views::input::observe_textarea_value(
             &input,
             window,
@@ -215,7 +224,6 @@ impl Composer {
 
         Composer {
             ui,
-            layers,
             target: Target {
                 thread: target.thread,
                 node: target.node,
@@ -254,28 +262,7 @@ impl Composer {
 }
 
 impl Render for Composer {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.ui.read(cx).focus_composer {
-            let ui = self.ui.clone();
-            let input = self.input.clone();
-            let layers = self.layers.clone();
-
-            window.defer(cx, move |window, cx| {
-                let should_focus = ui.update(cx, |ui, _| {
-                    if ui.focus_composer {
-                        ui.focus_composer = false;
-                        connected_device(ui).is_some()
-                    } else {
-                        false
-                    }
-                });
-
-                if should_focus && layers.top().is_none() {
-                    input.update(cx, |state, cx| state.focus(window, cx));
-                }
-            });
-        }
-
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (connected, device_name) = match connected_device(self.ui.read(cx)) {
             Some(device) => (true, device.name),
             None => (false, String::new()),

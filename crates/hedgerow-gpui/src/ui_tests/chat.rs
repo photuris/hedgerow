@@ -8,8 +8,9 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::{
     AppContext as _, ElementId, Entity, EntityInputHandler as _, InputEvent as _, KeyDownEvent,
-    KeyUpEvent, Keystroke, TestAppContext,
+    KeyUpEvent, Keystroke, Role, TestAppContext,
     component::input::TextareaState,
+    px,
     test::{TestQueryExt as _, TestWindowExt as _},
 };
 use hedgerow_core::model::{DeliveryStatus, Direction, NewMessage, ThreadId};
@@ -143,6 +144,38 @@ fn rendered_msg_ids(cx: &mut TestAppContext, f: &Fixture) -> Vec<i64> {
             .collect()
     })
     .expect("read rendered message ids")
+}
+
+/// Returns the row ids of every rendered incoming `("incoming", id)` bubble in
+/// the window.
+fn incoming_bubble_ids(cx: &mut TestAppContext, f: &Fixture) -> Vec<i64> {
+    cx.update_window(f.window, |_, window, _| {
+        window
+            .elements()
+            .into_iter()
+            .filter_map(|el| match el.path().last() {
+                Some(ElementId::NamedInteger(name, id)) if name.as_ref() == "incoming" => {
+                    i64::try_from(*id).ok()
+                }
+                _ => None,
+            })
+            .collect()
+    })
+    .expect("read rendered incoming message ids")
+}
+
+/// The sender of the stored channel 0 message behind row `id`.
+fn sender_of(cx: &mut TestAppContext, f: &Fixture, node: &str, id: i64) -> Option<String> {
+    cx.update(|cx| {
+        f.ui.read(cx)
+            .store
+            .messages(node, &ThreadId::Channel(0), 100)
+            .unwrap()
+            .into_iter()
+            .find(|m| m.id == id)
+            .unwrap_or_else(|| panic!("stored channel 0 message {id} missing"))
+            .sender
+    })
 }
 
 /// Returns the element id of the unique visible `Retry` button.
@@ -529,28 +562,21 @@ fn ctrl_f_in_the_composer_asks_the_search_box_for_focus(cx: &mut TestAppContext)
 fn named_incoming_bubbles_carry_the_name_style(cx: &mut TestAppContext) {
     let f = setup("thread:channel:0", cx);
     let node = device(cx, &f).node_id;
-    let stored = cx.update(|cx| {
-        f.ui.read(cx)
-            .store
-            .messages(&node, &ThreadId::Channel(0), 100)
-            .unwrap()
-    });
-    let incoming_msgs: Vec<_> = stored
-        .into_iter()
-        .filter(|m| m.direction == Direction::In)
-        .collect();
+    let bubbles = incoming_bubble_ids(cx, &f);
 
     assert_eq!(
-        incoming_msgs.len(),
+        bubbles.len(),
         3,
         "the demo channel has three incoming messages"
     );
 
-    let mut senders = Vec::new();
+    let senders: Vec<String> = bubbles
+        .iter()
+        .map(|&id| sender_of(cx, &f, &node, id).expect("demo channel messages are named"))
+        .collect();
 
-    for msg in &incoming_msgs {
-        let sender = msg.sender.clone().expect("demo channel messages are named");
-        let row_id = u64::try_from(msg.id).unwrap();
+    for (&id, sender) in bubbles.iter().zip(&senders) {
+        let row_id = u64::try_from(id).unwrap();
 
         assert!(
             cx.update_window(f.window, |_, window, _| {
@@ -563,11 +589,9 @@ fn named_incoming_bubbles_carry_the_name_style(cx: &mut TestAppContext) {
         assert!(
             texts_in(cx, f.window, ("msg", row_id))
                 .iter()
-                .any(|t| t == &sender),
+                .any(|t| t == sender),
             "sender label {sender:?} must be painted in bubble"
         );
-
-        senders.push(sender);
     }
 
     assert!(senders.iter().any(|s| s == "Bob"));
@@ -632,22 +656,16 @@ fn unnamed_and_outgoing_channel_bubbles_have_no_name_style(cx: &mut TestAppConte
         );
     }
 
-    let named: Vec<_> = cx
-        .update(|cx| {
-            f.ui.read(cx)
-                .store
-                .messages(&node, &ThreadId::Channel(0), 100)
-                .unwrap()
-        })
+    let named: Vec<i64> = incoming_bubble_ids(cx, &f)
         .into_iter()
-        .filter(|m| m.direction == Direction::In && m.id != unnamed_id)
+        .filter(|&id| id != unnamed_id)
         .collect();
 
     assert_eq!(named.len(), 3);
 
-    for msg in &named {
-        let row_id = u64::try_from(msg.id).unwrap();
-        let sender = msg.sender.as_deref().unwrap();
+    for id in named {
+        let row_id = u64::try_from(id).unwrap();
+        let sender = sender_of(cx, &f, &node, id).unwrap();
 
         assert!(
             cx.update_window(f.window, |_, window, _| {
@@ -655,6 +673,12 @@ fn unnamed_and_outgoing_channel_bubbles_have_no_name_style(cx: &mut TestAppConte
             })
             .unwrap(),
             "named channel bubble for {sender} must carry the named-bubble marker"
+        );
+        assert!(
+            texts_in(cx, f.window, ("msg", row_id))
+                .iter()
+                .any(|t| t == &sender),
+            "sender label {sender:?} must be painted in bubble"
         );
     }
 }
@@ -704,4 +728,211 @@ fn enter_while_composing_sends_nothing(cx: &mut TestAppContext) {
         f.fake.state().sent
     );
     assert_eq!(value_of(cx, f.window, "composer"), "nihao");
+}
+
+#[gpui_kit::test]
+fn a_revealed_message_is_centered_among_rows_of_unequal_height(cx: &mut TestAppContext) {
+    let f = setup("contacts", cx);
+    let node = device(cx, &f).node_id;
+    let target = in_app(cx, &f, |ui, cx| {
+        let mut target = None;
+
+        for n in 0..40 {
+            let text = if n == 20 {
+                "center target".to_string()
+            } else {
+                format!("row {n}\n{}", "variable height\n".repeat(n % 5))
+            };
+            let id = ui
+                .store
+                .insert_message(&node, &incoming(&text))
+                .unwrap()
+                .unwrap();
+
+            if n == 20 {
+                target = Some(id);
+            }
+        }
+
+        ui.bump(cx);
+
+        target.unwrap()
+    });
+    let target_key = u64::try_from(target).unwrap();
+
+    cx.update_window(f.window, |_, window, cx| {
+        window.click("search", cx);
+        window.input("center target", cx);
+    })
+    .unwrap();
+    settle(cx, f.window);
+    raw_click(cx, f.window, ("search-hit-row", target_key));
+    settle(cx, f.window);
+
+    let (viewport, row_visible, row) = cx
+        .update_window(f.window, |_, window, _| {
+            let row = window.find(("msg", target_key));
+
+            (window.find("msgs").bounds(), row.visible(), row.bounds())
+        })
+        .unwrap();
+    let error = (f32::from(viewport.center().y) - f32::from(row.center().y)).abs();
+
+    assert!(row_visible, "the revealed message row must be visible");
+    assert!(
+        error < 2.,
+        "reveal is not centered: error={error}, viewport={viewport:?}, row={row:?}"
+    );
+}
+
+#[gpui_kit::test]
+fn a_later_load_scrolls_only_when_the_newest_message_changes(cx: &mut TestAppContext) {
+    let f = setup("contacts", cx);
+    let node = device(cx, &f).node_id;
+    let target = in_app(cx, &f, |ui, cx| {
+        let mut target = None;
+
+        for n in 0..40 {
+            let text = if n == 20 {
+                "stay put target".to_string()
+            } else {
+                format!("row {n}\n{}", "variable height\n".repeat(n % 5))
+            };
+            let id = ui
+                .store
+                .insert_message(&node, &incoming(&text))
+                .unwrap()
+                .unwrap();
+
+            if n == 20 {
+                target = Some(id);
+            }
+        }
+
+        ui.bump(cx);
+
+        target.unwrap()
+    });
+    let target_key = u64::try_from(target).unwrap();
+
+    cx.update_window(f.window, |_, window, cx| {
+        window.click("search", cx);
+        window.input("stay put target", cx);
+    })
+    .unwrap();
+    settle(cx, f.window);
+    raw_click(cx, f.window, ("search-hit-row", target_key));
+    settle(cx, f.window);
+
+    let (viewport, before_bump) = cx
+        .update_window(f.window, |_, window, _| {
+            (
+                window.find("msgs").bounds(),
+                window.find(("msg", target_key)).bounds(),
+            )
+        })
+        .unwrap();
+    let initial_error = (f32::from(viewport.center().y) - f32::from(before_bump.center().y)).abs();
+
+    assert!(
+        initial_error < 2.,
+        "reveal must start centered before testing later loads: error={initial_error}"
+    );
+
+    // An unrelated reload with no new message must preserve the scroll offset.
+    in_app(cx, &f, |ui, cx| ui.bump(cx));
+    settle(cx, f.window);
+
+    let after_bump = cx
+        .update_window(f.window, |_, window, _| {
+            window.find(("msg", target_key)).bounds()
+        })
+        .unwrap();
+    let drift = (f32::from(after_bump.origin.y) - f32::from(before_bump.origin.y)).abs();
+
+    assert!(
+        drift < 0.5,
+        "an unrelated reload must leave the scroll position alone: before={before_bump:?}, after={after_bump:?}"
+    );
+
+    // A new incoming message changes the newest id and scrolls to the bottom.
+    let newest = in_app(cx, &f, |ui, cx| {
+        let id = ui
+            .store
+            .insert_message(&node, &incoming("fresh message at the bottom"))
+            .unwrap()
+            .unwrap();
+
+        ui.bump(cx);
+
+        id
+    });
+    let newest_key = u64::try_from(newest).unwrap();
+
+    settle(cx, f.window);
+
+    let (viewport, newest_visible, newest_bounds, target_after_arrival) = cx
+        .update_window(f.window, |_, window, _| {
+            let newest_el = window.find(("msg", newest_key));
+
+            (
+                window.find("msgs").bounds(),
+                newest_el.visible(),
+                newest_el.bounds(),
+                window.find(("msg", target_key)).bounds(),
+            )
+        })
+        .unwrap();
+
+    assert!(
+        newest_visible,
+        "a new message must scroll the newest row into view"
+    );
+    assert!(
+        newest_bounds.bottom() <= viewport.bottom() + px(1.),
+        "the newest row must reach the bottom of the viewport: newest={newest_bounds:?}, viewport={viewport:?}"
+    );
+    assert!(
+        target_after_arrival.origin.y < before_bump.origin.y - px(100.),
+        "scrolling to the bottom must move the earlier middle row upward"
+    );
+}
+
+#[gpui_kit::test]
+fn the_composer_takes_the_focus_when_a_thread_view_mounts(cx: &mut TestAppContext) {
+    let f = setup("thread:channel:0", cx);
+    let focused = cx
+        .update_window(f.window, |_, window, _| {
+            window
+                .within("composer")
+                .find_all_by_role(Role::MultilineTextInput)
+                .into_iter()
+                .next()
+                .expect("composer multiline input")
+                .focused()
+        })
+        .unwrap();
+
+    assert_eq!(focused, Some(true), "a mounted composer must take focus");
+}
+
+#[gpui_kit::test]
+fn a_draft_does_not_cross_nodes_that_share_a_channel_secret(cx: &mut TestAppContext) {
+    let f = setup("contacts", cx);
+
+    open_composer(cx, &f);
+    cx.update_window(f.window, |_, window, cx| {
+        window.input("first radio draft", cx);
+    })
+    .unwrap();
+    settle(cx, f.window);
+
+    f.session.send(Command::Disconnect);
+    settle(cx, f.window);
+    f.fake.state().device.node_id = other_node();
+    f.session.send(Command::Connect);
+    settle(cx, f.window);
+
+    assert_eq!(device(cx, &f).node_id, other_node());
+    assert_eq!(value_of(cx, f.window, "composer"), "");
 }

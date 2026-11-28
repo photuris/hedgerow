@@ -390,8 +390,6 @@ pub struct Ui {
     pub search: String,
     /// Set to ask the sidebar's search box to take focus; the box clears it.
     pub focus_search: bool,
-    /// Set to ask the open chat's composer to take focus; the composer clears it.
-    pub focus_composer: bool,
     /// The message the open chat should scroll to and flash, once.
     pub reveal: Option<i64>,
     /// Set when a notification click asks the shell to activate the window.
@@ -453,7 +451,6 @@ impl Ui {
             folded: false,
             search: String::new(),
             focus_search: false,
-            focus_composer: false,
             reveal: None,
             raise_window: false,
             toast_seq: 0,
@@ -589,7 +586,6 @@ impl Ui {
         // Forget the last open so clicking the open thread marks it read again.
         self.opened = None;
         self.view = View::Thread(thread);
-        self.focus_composer = true;
         self.reveal = None;
         cx.notify();
     }

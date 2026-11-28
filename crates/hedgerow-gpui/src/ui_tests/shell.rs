@@ -1024,6 +1024,15 @@ fn ctrl_b_in_the_search_box_leaves_the_sidebar_open(cx: &mut TestAppContext) {
 fn ctrl_b_outside_inputs_still_toggles_the_sidebar(cx: &mut TestAppContext) {
     let f = setup("thread:channel:0", cx);
 
+    cx.update_window(f.window, |_, window, cx| window.blur(cx))
+        .unwrap();
+    settle(cx, f.window);
+    assert_eq!(
+        cx.update_window(f.window, |_, window, _| window.find("shell").focused())
+            .unwrap(),
+        Some(true)
+    );
+
     press_chord(cx, &f, "b");
     assert!(sidebar_gone(cx, &f));
 

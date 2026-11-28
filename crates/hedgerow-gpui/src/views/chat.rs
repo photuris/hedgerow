@@ -459,7 +459,6 @@ impl Render for Chat {
                     .min_h_0()
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
-                    .vertical_scrollbar(&self.scroll)
                     .px(views::GUTTER)
                     .py(px(12.))
                     .flex()
@@ -476,7 +475,8 @@ impl Render for Chat {
                                 .child(views::text("No messages yet")),
                         )
                     })
-                    .children(rows),
+                    .children(rows)
+                    .vertical_scrollbar(&self.scroll),
             )
             .child(self.composer.clone())
     }
@@ -558,7 +558,15 @@ impl RenderOnce for Bubble {
             .flex_col()
             .max_w(relative(0.7))
             .when(outgoing, |d| d.self_end().items_end())
-            .when(!outgoing, |d| d.self_start().items_start())
+            .when(!outgoing, |d| {
+                d.self_start().items_start().child(
+                    div()
+                        .id(("incoming", row_id))
+                        .test_support()
+                        .absolute()
+                        .size_0(),
+                )
+            })
             .when(named.is_some(), |d| {
                 d.child(
                     div()
