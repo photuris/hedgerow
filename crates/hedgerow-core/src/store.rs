@@ -11,17 +11,18 @@
 //! stored channel. Every method taking a channel [`ThreadId`] resolves it
 //! that way at call time.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::types::Type;
-use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, TransactionBehavior, params};
 
 use crate::error::{Error, Result};
 use crate::model::{
     Channel, Contact, ContactKind, DeliveryStatus, DeviceInfo, Direction, Message, NewMessage,
-    NotifyMode, ThreadId, ThreadSummary,
+    NotifyMode, SearchHit, SearchSnapshot, ThreadId, ThreadSummary,
 };
 use crate::text;
 
@@ -30,6 +31,53 @@ const SCHEMA_VERSION: u32 = 3;
 
 /// Prefix of the fallback thread key for a slot with no stored channel.
 const SLOT_KEY_PREFIX: &str = "idx:";
+
+/// Column list matching [`message_from_row`].
+macro_rules! message_cols {
+    () => {
+        "id, direction, sender, text, sender_ts, received_at, path_len, snr, status"
+    };
+}
+
+/// SQL for loading the newest page of messages in one thread.
+const MESSAGES_SQL: &str = concat!(
+    "SELECT ",
+    message_cols!(),
+    " FROM messages WHERE node_id = ?1 AND thread_kind = ?2 AND thread_key = ?3 \
+     ORDER BY id DESC LIMIT ?4"
+);
+
+/// SQL for loading one message by id.
+const MESSAGE_BY_ID_SQL: &str = concat!(
+    "SELECT ",
+    message_cols!(),
+    ", thread_kind, thread_key FROM messages WHERE node_id = ?1 AND id = ?2"
+);
+
+/// SQL for searching addressable messages newest first, pre-filtering hidden
+/// channel secrets before running `LIKE`.
+const SEARCH_SQL: &str = concat!(
+    "SELECT ",
+    message_cols!(),
+    ", thread_kind, thread_key FROM messages \
+     WHERE node_id = ?1 \
+       AND (thread_kind != 'channel' \
+            OR thread_key LIKE 'idx:%' \
+            OR thread_key IN (SELECT secret_hex FROM channels WHERE node_id = ?1)) \
+       AND (text LIKE ?2 ESCAPE '\\' OR sender LIKE ?2 ESCAPE '\\') \
+     ORDER BY id DESC"
+);
+
+/// SQL for reading incoming unread messages of one thread oldest first.
+const UNREAD_INCOMING_SQL: &str = concat!(
+    "SELECT ",
+    message_cols!(),
+    " FROM messages \
+     WHERE node_id = ?1 AND thread_kind = ?2 AND thread_key = ?3 AND direction = 'in' \
+       AND id > coalesce((SELECT last_read_id FROM thread_state \
+                          WHERE node_id = ?1 AND thread_kind = ?2 AND thread_key = ?3), 0) \
+     ORDER BY id"
+);
 
 /// Database schema for the current version; every statement is idempotent.
 const SCHEMA: &str = "
@@ -42,18 +90,29 @@ CREATE INDEX IF NOT EXISTS messages_ack ON messages(node_id, ack_tag);
 CREATE TABLE IF NOT EXISTS thread_state(node_id TEXT NOT NULL, thread_kind TEXT NOT NULL, thread_key TEXT NOT NULL, last_read_id INTEGER NOT NULL DEFAULT 0, notify TEXT NOT NULL DEFAULT 'default', archived_id INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(node_id, thread_kind, thread_key));
 ";
 
-/// Handle to the database; clones share one connection.
+/// Composite indexes applied idempotently for both fresh and existing stores
+/// without bumping [`SCHEMA_VERSION`].
+const INDEXES: &str = "
+CREATE INDEX IF NOT EXISTS messages_thread_id ON messages(node_id, thread_kind, thread_key, id DESC);
+CREATE INDEX IF NOT EXISTS messages_thread_dir_id ON messages(node_id, thread_kind, thread_key, direction, id DESC);
+CREATE INDEX IF NOT EXISTS messages_node_id ON messages(node_id, id DESC);
+";
+
+/// Handle to the database; clones share the underlying connections.
 #[derive(Clone)]
 pub struct Store {
-    /// The single connection, serialised by the mutex.
-    conn: Arc<Mutex<Connection>>,
+    /// Connection used for writes (and shared with reads for in-memory stores).
+    write: Arc<Mutex<Connection>>,
+    /// Dedicated read-only connection for file-backed stores.
+    read: Arc<Mutex<Connection>>,
 }
 
 impl Store {
     /// Opens (creating when missing) the database file at `path`.
     ///
-    /// Creates the parent directory when it does not exist and switches
-    /// the file to WAL mode.
+    /// Creates the parent directory when it does not exist, switches the file
+    /// to WAL mode, ensures indexes exist, and opens a dedicated read-only
+    /// connection so reads do not contend with the write lock.
     ///
     /// # Errors
     ///
@@ -66,12 +125,26 @@ impl Store {
             std::fs::create_dir_all(parent)?;
         }
 
-        let mut conn = Connection::open(path)?;
-        conn.busy_timeout(std::time::Duration::from_secs(5))?;
-        conn.pragma_update(None, "journal_mode", "WAL")?;
-        init_schema(&mut conn)?;
+        let mut write_conn = Connection::open(path)?;
+        write_conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        write_conn.pragma_update(None, "journal_mode", "WAL")?;
+        write_conn.pragma_update(None, "synchronous", "NORMAL")?;
+        write_conn.pragma_update(None, "temp_store", "MEMORY")?;
+        write_conn.pragma_update(None, "cache_size", -16_000)?;
+        init_schema(&mut write_conn)?;
 
-        Ok(Store::from_connection(conn))
+        let read_conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        read_conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        read_conn.pragma_update(None, "temp_store", "MEMORY")?;
+        read_conn.pragma_update(None, "cache_size", -16_000)?;
+
+        Ok(Store {
+            write: Arc::new(Mutex::new(write_conn)),
+            read: Arc::new(Mutex::new(read_conn)),
+        })
     }
 
     /// Opens a private in-memory database, for tests and UI-test mode.
@@ -81,22 +154,27 @@ impl Store {
     /// Returns [`Error::Db`] when SQLite fails to initialise.
     pub fn open_memory() -> Result<Store> {
         let mut conn = Connection::open_in_memory()?;
+        conn.pragma_update(None, "temp_store", "MEMORY")?;
         init_schema(&mut conn)?;
 
-        Ok(Store::from_connection(conn))
+        let shared = Arc::new(Mutex::new(conn));
+
+        Ok(Store {
+            write: Arc::clone(&shared),
+            read: shared,
+        })
     }
 
-    /// Wraps an initialised connection.
-    fn from_connection(conn: Connection) -> Store {
-        Store {
-            conn: Arc::new(Mutex::new(conn)),
-        }
-    }
-
-    /// Locks the connection; a poisoned lock is recovered because every
+    /// Locks the write connection; a poisoned lock is recovered because every
     /// multi-statement write runs in a transaction.
     fn lock(&self) -> MutexGuard<'_, Connection> {
-        self.conn.lock().unwrap_or_else(PoisonError::into_inner)
+        self.write.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Locks the read connection; a poisoned lock is recovered because reads
+    /// never mutate state.
+    fn lock_read(&self) -> MutexGuard<'_, Connection> {
+        self.read.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     // ── Devices ─────────────────────────────────────────────────────────────
@@ -135,14 +213,9 @@ impl Store {
     /// Returns [`Error::Db`] on SQLite failure and [`Error::Invalid`] when
     /// the stored record cannot be decoded.
     pub fn device(&self, node: &str) -> Result<Option<DeviceInfo>> {
-        let json: Option<String> = self
-            .lock()
-            .query_row(
-                "SELECT info_json FROM devices WHERE node_id = ?1",
-                params![node],
-                |r| r.get(0),
-            )
-            .optional()?;
+        let conn = self.lock_read();
+        let mut stmt = conn.prepare_cached("SELECT info_json FROM devices WHERE node_id = ?1")?;
+        let json: Option<String> = stmt.query_row(params![node], |r| r.get(0)).optional()?;
 
         json.map(|j| {
             serde_json::from_str(&j).map_err(|e| Error::Invalid(format!("device record: {e}")))
@@ -156,12 +229,9 @@ impl Store {
     ///
     /// Returns [`Error::Db`] on SQLite failure.
     pub fn last_node(&self) -> Result<Option<String>> {
-        let value: Option<Option<String>> = self
-            .lock()
-            .query_row("SELECT value FROM meta WHERE key = 'last_node'", [], |r| {
-                r.get(0)
-            })
-            .optional()?;
+        let conn = self.lock_read();
+        let mut stmt = conn.prepare_cached("SELECT value FROM meta WHERE key = 'last_node'")?;
+        let value: Option<Option<String>> = stmt.query_row([], |r| r.get(0)).optional()?;
 
         Ok(value.flatten())
     }
@@ -219,25 +289,55 @@ impl Store {
     ///
     /// Returns [`Error::Db`] on SQLite failure.
     pub fn contacts(&self, node: &str) -> Result<Vec<Contact>> {
-        let conn = self.lock();
-        let mut stmt = conn.prepare(
+        let conn = self.lock_read();
+        let mut stmt = conn.prepare_cached(
             "SELECT public_key, name, kind, path_len, last_advert, lat, lon, last_modified \
              FROM contacts WHERE node_id = ?1 ORDER BY name COLLATE NOCASE, public_key",
         )?;
-        let rows = stmt.query_map(params![node], |r| {
-            Ok(Contact {
-                public_key: r.get(0)?,
-                name: r.get(1)?,
-                kind: ContactKind::from_u8(r.get(2)?),
-                path_len: r.get(3)?,
-                last_advert: r.get(4)?,
-                lat: r.get(5)?,
-                lon: r.get(6)?,
-                last_modified: r.get(7)?,
-            })
-        })?;
+        let rows = stmt.query_map(params![node], contact_from_row)?;
 
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Finds the contact of `node` whose `public_key` begins with `prefix`,
+    /// breaking ties by lexicographically smallest `public_key`.
+    ///
+    /// An empty `prefix` always returns `Ok(None)`. Whitespace is not trimmed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Db`] on SQLite failure.
+    pub fn contact_by_prefix(&self, node: &str, prefix: &str) -> Result<Option<Contact>> {
+        if prefix.is_empty() {
+            return Ok(None);
+        }
+
+        let conn = self.lock_read();
+
+        if let Some(upper) = prefix_upper_bound(prefix) {
+            let mut stmt = conn.prepare_cached(
+                "SELECT public_key, name, kind, path_len, last_advert, lat, lon, last_modified \
+                 FROM contacts \
+                 WHERE node_id = ?1 AND public_key >= ?2 AND public_key < ?3 \
+                 ORDER BY public_key LIMIT 1",
+            )?;
+
+            Ok(stmt
+                .query_row(params![node, prefix, upper], contact_from_row)
+                .optional()?)
+        } else {
+            let mut stmt = conn.prepare_cached(
+                "SELECT public_key, name, kind, path_len, last_advert, lat, lon, last_modified \
+                 FROM contacts \
+                 WHERE node_id = ?1 AND public_key >= ?2 \
+                   AND substr(public_key, 1, length(?2)) = ?2 \
+                 ORDER BY public_key LIMIT 1",
+            )?;
+
+            Ok(stmt
+                .query_row(params![node, prefix], contact_from_row)
+                .optional()?)
+        }
     }
 
     /// Returns the newest `last_modified` among the contacts of `node`, or 0.
@@ -246,11 +346,10 @@ impl Store {
     ///
     /// Returns [`Error::Db`] on SQLite failure.
     pub fn max_contact_modified(&self, node: &str) -> Result<u32> {
-        let max: Option<u32> = self.lock().query_row(
-            "SELECT max(last_modified) FROM contacts WHERE node_id = ?1",
-            params![node],
-            |r| r.get(0),
-        )?;
+        let conn = self.lock_read();
+        let mut stmt =
+            conn.prepare_cached("SELECT max(last_modified) FROM contacts WHERE node_id = ?1")?;
+        let max: Option<u32> = stmt.query_row(params![node], |r| r.get(0))?;
 
         Ok(max.unwrap_or(0))
     }
@@ -269,7 +368,7 @@ impl Store {
         tx.execute("DELETE FROM channels WHERE node_id = ?1", params![node])?;
 
         {
-            let mut stmt = tx.prepare(
+            let mut stmt = tx.prepare_cached(
                 "INSERT INTO channels(node_id, idx, name, secret_hex) VALUES(?1, ?2, ?3, ?4)",
             )?;
 
@@ -290,18 +389,34 @@ impl Store {
     /// Returns [`Error::Db`] on SQLite failure and [`Error::Invalid`] when a
     /// stored secret is malformed.
     pub fn channels(&self, node: &str) -> Result<Vec<Channel>> {
-        let conn = self.lock();
+        let conn = self.lock_read();
 
-        stored_channels(&conn, node)?
-            .into_iter()
-            .map(|(idx, name, secret_hex)| {
-                Ok(Channel {
-                    idx,
-                    name,
-                    secret: text::parse_secret(&secret_hex)?,
-                })
+        parse_stored_channels(stored_channels(&conn, node)?)
+    }
+
+    /// Returns the channel stored at slot `idx` of `node`, if any.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Db`] on SQLite failure and [`Error::Invalid`] when the
+    /// stored secret is malformed.
+    pub fn channel(&self, node: &str, idx: u8) -> Result<Option<Channel>> {
+        let conn = self.lock_read();
+        let mut stmt = conn.prepare_cached(
+            "SELECT name, secret_hex FROM channels WHERE node_id = ?1 AND idx = ?2",
+        )?;
+        let row: Option<(String, String)> = stmt
+            .query_row(params![node, idx], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+
+        row.map(|(name, secret_hex)| {
+            Ok(Channel {
+                idx,
+                name,
+                secret: text::parse_secret(&secret_hex)?,
             })
-            .collect()
+        })
+        .transpose()
     }
 
     // ── Messages ────────────────────────────────────────────────────────────
@@ -314,24 +429,24 @@ impl Store {
     pub fn insert_message(&self, node: &str, m: &NewMessage) -> Result<Option<i64>> {
         let conn = self.lock();
         let (kind, key) = thread_key(&conn, node, &m.thread)?;
-        let inserted = conn.execute(
+        let mut stmt = conn.prepare_cached(
             "INSERT INTO messages(node_id, thread_kind, thread_key, direction, sender, text, \
              sender_ts, received_at, path_len, snr, status) \
              VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) ON CONFLICT DO NOTHING",
-            params![
-                node,
-                kind,
-                key,
-                direction_str(m.direction),
-                m.sender,
-                m.text,
-                m.sender_ts,
-                m.received_at,
-                m.path_len,
-                m.snr.map(f64::from),
-                m.status.as_str(),
-            ],
         )?;
+        let inserted = stmt.execute(params![
+            node,
+            kind,
+            key,
+            direction_str(m.direction),
+            m.sender,
+            m.text,
+            m.sender_ts,
+            m.received_at,
+            m.path_len,
+            m.snr.map(f64::from),
+            m.status.as_str(),
+        ])?;
 
         if inserted == 0 {
             return Ok(None);
@@ -346,26 +461,71 @@ impl Store {
     ///
     /// Returns [`Error::Db`] on SQLite failure.
     pub fn messages(&self, node: &str, thread: &ThreadId, limit: u32) -> Result<Vec<Message>> {
-        let conn = self.lock();
-        let (kind, key) = thread_key(&conn, node, thread)?;
+        let mut conn = self.lock_read();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        let (kind, key) = thread_key(&tx, node, thread)?;
 
-        if row_thread(&conn, node, kind, &key)?.as_ref() != Some(thread) {
+        if row_thread(&tx, node, kind, &key)?.as_ref() != Some(thread) {
             return Ok(Vec::new());
         }
 
-        let mut stmt = conn.prepare(&format!(
-            "SELECT {MESSAGE_COLS} FROM messages \
-             WHERE node_id = ?1 AND thread_kind = ?2 AND thread_key = ?3 \
-             ORDER BY id DESC LIMIT ?4"
-        ))?;
-        let rows = stmt.query_map(params![node, kind, key, limit], |r| {
-            message_from_row(r, thread.clone())
-        })?;
-        let mut messages: Vec<Message> = rows.collect::<rusqlite::Result<_>>()?;
+        let mut messages: Vec<Message> = {
+            let mut stmt = tx.prepare_cached(MESSAGES_SQL)?;
+            let rows = stmt.query_map(params![node, kind, key, limit], |r| {
+                message_from_row(r, thread.clone())
+            })?;
 
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+
+        tx.commit()?;
         messages.reverse();
 
         Ok(messages)
+    }
+
+    /// Reports whether `thread` has any stored message with `id < oldest_id`
+    /// under `node`'s current channel mapping.
+    ///
+    /// Returns `Ok(false)` immediately when `oldest_id <= 0`, when `thread` is
+    /// an empty contact key, or when the resolved key is not addressable as
+    /// `thread` (such as a higher duplicate channel slot).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Db`] on SQLite failure.
+    pub fn has_older_messages(
+        &self,
+        node: &str,
+        thread: &ThreadId,
+        oldest_id: i64,
+    ) -> Result<bool> {
+        if oldest_id <= 0 || matches!(thread, ThreadId::Contact(k) if k.is_empty()) {
+            return Ok(false);
+        }
+
+        let mut conn = self.lock_read();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        let (kind, key) = thread_key(&tx, node, thread)?;
+
+        if row_thread(&tx, node, kind, &key)?.as_ref() != Some(thread) {
+            return Ok(false);
+        }
+
+        let found: Option<i64> = {
+            let mut stmt = tx.prepare_cached(
+                "SELECT 1 FROM messages \
+                 WHERE node_id = ?1 AND thread_kind = ?2 AND thread_key = ?3 AND id < ?4 \
+                 LIMIT 1",
+            )?;
+
+            stmt.query_row(params![node, kind, key, oldest_id], |r| r.get(0))
+                .optional()?
+        };
+
+        tx.commit()?;
+
+        Ok(found.is_some())
     }
 
     /// Returns one message of `node`; `None` for another node's message or
@@ -375,29 +535,27 @@ impl Store {
     ///
     /// Returns [`Error::Db`] on SQLite failure.
     pub fn message(&self, node: &str, id: i64) -> Result<Option<Message>> {
-        let conn = self.lock();
-        let found = conn
-            .query_row(
-                &format!(
-                    "SELECT {MESSAGE_COLS}, thread_kind, thread_key FROM messages \
-                     WHERE node_id = ?1 AND id = ?2"
-                ),
-                params![node, id],
-                |r| {
-                    let kind: String = r.get(9)?;
-                    let key: String = r.get(10)?;
+        let mut conn = self.lock_read();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        let found = {
+            let mut stmt = tx.prepare_cached(MESSAGE_BY_ID_SQL)?;
 
-                    Ok((message_from_row(r, ThreadId::Channel(0))?, kind, key))
-                },
-            )
-            .optional()?;
+            stmt.query_row(params![node, id], |r| {
+                let kind: String = r.get(9)?;
+                let key: String = r.get(10)?;
+
+                Ok((message_from_row(r, ThreadId::Channel(0))?, kind, key))
+            })
+            .optional()?
+        };
         let Some((mut message, kind, key)) = found else {
             return Ok(None);
         };
-        let Some(thread) = row_thread(&conn, node, &kind, &key)? else {
+        let Some(thread) = row_thread(&tx, node, &kind, &key)? else {
             return Ok(None);
         };
 
+        tx.commit()?;
         message.thread = thread;
 
         Ok(Some(message))
@@ -424,35 +582,114 @@ impl Store {
 
         let limit = usize::try_from(limit).unwrap_or(usize::MAX);
         let pattern = format!("%{}%", escape_like(query));
-        let conn = self.lock();
-        // Read once: a per-row lookup made hidden matches cost a query each.
-        let channels = stored_channels(&conn, node)?;
-        let mut stmt = conn.prepare(&format!(
-            "SELECT {MESSAGE_COLS}, thread_kind, thread_key FROM messages \
-             WHERE node_id = ?1 AND (text LIKE ?2 ESCAPE '\\' OR sender LIKE ?2 ESCAPE '\\') \
-             ORDER BY id DESC"
-        ))?;
-        let mut rows = stmt.query(params![node, pattern])?;
-        let mut found = Vec::new();
+        let mut conn = self.lock_read();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        // Read once inside the same snapshot: hidden channel rows are skipped
+        // in SQL, and `idx:<n>` rows are validated against this channel table.
+        let channels = stored_channels(&tx, node)?;
+        let found = {
+            let mut stmt = tx.prepare_cached(SEARCH_SQL)?;
+            let mut rows = stmt.query(params![node, pattern])?;
+            let mut found = Vec::new();
 
-        while found.len() < limit
-            && let Some(r) = rows.next()?
-        {
-            let kind: String = r.get(9)?;
-            let key: String = r.get(10)?;
-            let thread = if kind == "channel" {
-                resolve_channel_key(&channels, &key)
-            } else {
-                Some(ThreadId::Contact(key))
-            };
-            let Some(thread) = thread else {
-                continue;
-            };
+            while found.len() < limit
+                && let Some(r) = rows.next()?
+            {
+                let kind: String = r.get(9)?;
+                let key: String = r.get(10)?;
+                let thread = if kind == "channel" {
+                    resolve_channel_key(&channels, &key)
+                } else {
+                    Some(ThreadId::Contact(key))
+                };
+                let Some(thread) = thread else {
+                    continue;
+                };
 
-            found.push(message_from_row(r, thread)?);
-        }
+                found.push(message_from_row(r, thread)?);
+            }
+
+            found
+        };
+
+        tx.commit()?;
 
         Ok(found)
+    }
+
+    /// Searches addressable messages of `node` and resolves titles, channel
+    /// secrets, and the node's channel list from one consistent SQLite read
+    /// snapshot.
+    ///
+    /// For an empty or whitespace-only `query`, returns no hits together with
+    /// the current stored `channels`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Db`] on SQLite failure and [`Error::Invalid`] when a
+    /// stored channel secret is malformed.
+    pub fn search_snapshot(&self, node: &str, query: &str, limit: u32) -> Result<SearchSnapshot> {
+        let query = query.trim();
+        let mut conn = self.lock_read();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        let raw_channels = stored_channels(&tx, node)?;
+        let channels = parse_stored_channels(raw_channels.clone())?;
+
+        if query.is_empty() {
+            tx.commit()?;
+
+            return Ok(SearchSnapshot {
+                hits: Vec::new(),
+                channels,
+            });
+        }
+
+        let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+        let pattern = format!("%{}%", escape_like(query));
+        let contacts = read_contact_names(&tx, node)?;
+        let hits = {
+            let mut stmt = tx.prepare_cached(SEARCH_SQL)?;
+            let mut rows = stmt.query(params![node, pattern])?;
+            let mut hits = Vec::new();
+
+            while hits.len() < limit
+                && let Some(r) = rows.next()?
+            {
+                let kind: String = r.get(9)?;
+                let key: String = r.get(10)?;
+                let (thread, title, channel_secret) = if kind == "channel" {
+                    let Some(thread) = resolve_channel_key(&raw_channels, &key) else {
+                        continue;
+                    };
+                    let ThreadId::Channel(idx) = thread else {
+                        continue;
+                    };
+                    let (title, secret) = channels.iter().find(|ch| ch.idx == idx).map_or_else(
+                        || (format!("Channel {idx}"), None),
+                        |ch| (ch.name.clone(), Some(ch.secret)),
+                    );
+
+                    (thread, title, secret)
+                } else {
+                    let title = lookup_contact_name(&contacts, &key)
+                        .map_or_else(|| key.clone(), str::to_string);
+
+                    (ThreadId::Contact(key), title, None)
+                };
+
+                hits.push(SearchHit {
+                    message: message_from_row(r, thread)?,
+                    title,
+                    channel_secret,
+                });
+            }
+
+            hits
+        };
+
+        tx.commit()?;
+
+        Ok(SearchSnapshot { hits, channels })
     }
 
     /// Sets a message's delivery status; `ack` of `None` keeps the ack tag.
@@ -461,10 +698,12 @@ impl Store {
     ///
     /// Returns [`Error::Db`] on SQLite failure.
     pub fn set_status(&self, id: i64, status: DeliveryStatus, ack: Option<[u8; 4]>) -> Result<()> {
-        self.lock().execute(
+        let conn = self.lock();
+        let mut stmt = conn.prepare_cached(
             "UPDATE messages SET status = ?1, ack_tag = coalesce(?2, ack_tag) WHERE id = ?3",
-            params![status.as_str(), ack.map(|a| a.to_vec()), id],
         )?;
+
+        stmt.execute(params![status.as_str(), ack.map(|a| a.to_vec()), id])?;
 
         Ok(())
     }
@@ -475,14 +714,14 @@ impl Store {
     ///
     /// Returns [`Error::Db`] on SQLite failure.
     pub fn message_by_ack(&self, node: &str, ack: [u8; 4]) -> Result<Option<i64>> {
-        Ok(self
-            .lock()
-            .query_row(
-                "SELECT id FROM messages WHERE node_id = ?1 AND ack_tag = ?2 \
-                 ORDER BY id DESC LIMIT 1",
-                params![node, ack.to_vec()],
-                |r| r.get(0),
-            )
+        let conn = self.lock_read();
+        let mut stmt = conn.prepare_cached(
+            "SELECT id FROM messages WHERE node_id = ?1 AND ack_tag = ?2 \
+             ORDER BY id DESC LIMIT 1",
+        )?;
+
+        Ok(stmt
+            .query_row(params![node, ack.to_vec()], |r| r.get(0))
             .optional()?)
     }
 
@@ -520,44 +759,164 @@ impl Store {
     ///
     /// Returns [`Error::Db`] on SQLite failure.
     pub fn threads(&self, node: &str) -> Result<Vec<ThreadSummary>> {
-        let conn = self.lock();
-        let mut threads = Vec::new();
+        self.threads_inner(node, || ())
+    }
 
-        for (idx, name, secret_hex) in stored_channels(&conn, node)? {
-            threads.push(summarize(
-                &conn,
-                node,
-                ThreadId::Channel(idx),
-                "channel",
-                &secret_hex,
-                name,
-            )?);
+    /// Test-only hook into [`Store::threads`] invoked right after the
+    /// latest-message query completes and before the unread-count query runs.
+    #[cfg(test)]
+    fn threads_with_hook(
+        &self,
+        node: &str,
+        after_latest: impl FnOnce(),
+    ) -> Result<Vec<ThreadSummary>> {
+        self.threads_inner(node, after_latest)
+    }
+
+    /// Shared implementation of [`Store::threads`], executing five constant
+    /// `SELECT` statements inside one deferred read transaction.
+    fn threads_inner(&self, node: &str, after_latest: impl FnOnce()) -> Result<Vec<ThreadSummary>> {
+        let (channels, states, contacts, latest, unreads) = {
+            let mut conn = self.lock_read();
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
+
+            let channels = stored_channels(&tx, node)?;
+
+            let states: HashMap<(String, String), (i64, NotifyMode, i64)> = {
+                let mut stmt = tx.prepare_cached(
+                    "SELECT thread_kind, thread_key, last_read_id, notify, archived_id \
+                     FROM thread_state WHERE node_id = ?1",
+                )?;
+                let rows = stmt.query_map(params![node], |r| {
+                    let kind: String = r.get(0)?;
+                    let key: String = r.get(1)?;
+                    let last_read_id: i64 = r.get(2)?;
+                    let notify_raw: String = r.get(3)?;
+                    let archived_id: i64 = r.get(4)?;
+
+                    Ok((
+                        (kind, key),
+                        (last_read_id, parse_notify(&notify_raw), archived_id),
+                    ))
+                })?;
+
+                rows.collect::<rusqlite::Result<_>>()?
+            };
+
+            let contacts = read_contact_names(&tx, node)?;
+
+            let latest: HashMap<(String, String), LatestRow> = {
+                let mut stmt = tx.prepare_cached(
+                    "SELECT m.thread_kind, m.thread_key, m.id, m.sender, m.text, m.received_at \
+                     FROM messages m \
+                     JOIN ( \
+                       SELECT thread_kind, thread_key, max(id) AS max_id \
+                       FROM messages \
+                       WHERE node_id = ?1 \
+                       GROUP BY thread_kind, thread_key \
+                     ) latest ON m.id = latest.max_id",
+                )?;
+                let rows = stmt.query_map(params![node], |r| {
+                    let kind: String = r.get(0)?;
+                    let key: String = r.get(1)?;
+
+                    Ok((
+                        (kind, key),
+                        LatestRow {
+                            id: r.get(2)?,
+                            sender: r.get(3)?,
+                            text: r.get(4)?,
+                            received_at: r.get(5)?,
+                        },
+                    ))
+                })?;
+
+                rows.collect::<rusqlite::Result<_>>()?
+            };
+
+            after_latest();
+
+            let unreads: HashMap<(String, String), u32> = {
+                let mut stmt = tx.prepare_cached(
+                    "SELECT m.thread_kind, m.thread_key, count(*) \
+                     FROM messages m \
+                     LEFT JOIN thread_state s \
+                       ON s.node_id = m.node_id AND s.thread_kind = m.thread_kind \
+                       AND s.thread_key = m.thread_key \
+                     WHERE m.node_id = ?1 AND m.direction = 'in' \
+                       AND m.id > coalesce(s.last_read_id, 0) \
+                     GROUP BY m.thread_kind, m.thread_key",
+                )?;
+                let rows = stmt.query_map(params![node], |r| {
+                    let kind: String = r.get(0)?;
+                    let key: String = r.get(1)?;
+                    let count: u32 = r.get(2)?;
+
+                    Ok(((kind, key), count))
+                })?;
+
+                rows.collect::<rusqlite::Result<_>>()?
+            };
+
+            (channels, states, contacts, latest, unreads)
+        };
+
+        let mut threads = Vec::with_capacity(channels.len() + latest.len());
+
+        for (idx, name, secret_hex) in channels {
+            let map_key = ("channel".to_string(), secret_hex);
+            let (last_sender, last_text, last_at) = match latest.get(&map_key) {
+                Some(row) => (
+                    row.sender.clone(),
+                    Some(row.text.clone()),
+                    Some(row.received_at),
+                ),
+                None => (None, None, None),
+            };
+            let unread = unreads.get(&map_key).copied().unwrap_or(0);
+            let notify = states
+                .get(&map_key)
+                .map_or(NotifyMode::Default, |(_, notify, _)| *notify);
+
+            threads.push(ThreadSummary {
+                thread: ThreadId::Channel(idx),
+                title: name,
+                last_sender,
+                last_text,
+                last_at,
+                unread,
+                notify,
+                archived: false,
+            });
         }
 
-        let mut stmt = conn.prepare(
-            "SELECT thread_key, max(id) <= coalesce((SELECT archived_id FROM thread_state \
-             WHERE node_id = ?1 AND thread_kind = 'contact' AND thread_key = m.thread_key), 0) \
-             FROM messages m WHERE node_id = ?1 AND thread_kind = 'contact' GROUP BY thread_key",
-        )?;
-        let keys: Vec<(String, bool)> = stmt
-            .query_map(params![node], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<rusqlite::Result<_>>()?;
         let mut contact_threads = Vec::new();
 
-        for (key, archived) in keys {
-            let title = contact_name(&conn, node, &key)?.unwrap_or_else(|| key.clone());
-            let summary = summarize(
-                &conn,
-                node,
-                ThreadId::Contact(key.clone()),
-                "contact",
-                &key,
-                title,
-            )?;
+        for ((kind, key), row) in latest {
+            if kind != "contact" {
+                continue;
+            }
+
+            let map_key = (kind, key);
+            let unread = unreads.get(&map_key).copied().unwrap_or(0);
+            let (notify, archived_id) = states
+                .get(&map_key)
+                .map_or((NotifyMode::Default, 0), |(_, notify, archived_id)| {
+                    (*notify, *archived_id)
+                });
+            let key = map_key.1;
+            let title =
+                lookup_contact_name(&contacts, &key).map_or_else(|| key.clone(), str::to_string);
 
             contact_threads.push(ThreadSummary {
-                archived,
-                ..summary
+                thread: ThreadId::Contact(key),
+                title,
+                last_sender: row.sender,
+                last_text: Some(row.text),
+                last_at: Some(row.received_at),
+                unread,
+                notify,
+                archived: row.id <= archived_id,
             });
         }
 
@@ -579,15 +938,15 @@ impl Store {
     pub fn mark_read(&self, node: &str, thread: &ThreadId) -> Result<()> {
         let conn = self.lock();
         let (kind, key) = thread_key(&conn, node, thread)?;
-
-        conn.execute(
+        let mut stmt = conn.prepare_cached(
             "INSERT INTO thread_state(node_id, thread_kind, thread_key, last_read_id) \
              VALUES(?1, ?2, ?3, coalesce((SELECT max(id) FROM messages \
              WHERE node_id = ?1 AND thread_kind = ?2 AND thread_key = ?3), 0)) \
              ON CONFLICT(node_id, thread_kind, thread_key) \
              DO UPDATE SET last_read_id = excluded.last_read_id",
-            params![node, kind, key],
         )?;
+
+        stmt.execute(params![node, kind, key])?;
 
         Ok(())
     }
@@ -601,23 +960,25 @@ impl Store {
     pub fn mark_unread(&self, node: &str, thread: &ThreadId) -> Result<()> {
         let conn = self.lock();
         let (kind, key) = thread_key(&conn, node, thread)?;
-        let newest_in: Option<i64> = conn.query_row(
-            "SELECT max(id) FROM messages \
-             WHERE node_id = ?1 AND thread_kind = ?2 AND thread_key = ?3 AND direction = 'in'",
-            params![node, kind, key],
-            |r| r.get(0),
-        )?;
+        let newest_in: Option<i64> = {
+            let mut stmt = conn.prepare_cached(
+                "SELECT max(id) FROM messages \
+                 WHERE node_id = ?1 AND thread_kind = ?2 AND thread_key = ?3 AND direction = 'in'",
+            )?;
+
+            stmt.query_row(params![node, kind, key], |r| r.get(0))?
+        };
         let Some(newest_in) = newest_in else {
             return Ok(());
         };
-
-        conn.execute(
+        let mut stmt = conn.prepare_cached(
             "INSERT INTO thread_state(node_id, thread_kind, thread_key, last_read_id) \
              VALUES(?1, ?2, ?3, ?4) \
              ON CONFLICT(node_id, thread_kind, thread_key) \
              DO UPDATE SET last_read_id = excluded.last_read_id",
-            params![node, kind, key, newest_in - 1],
         )?;
+
+        stmt.execute(params![node, kind, key, newest_in - 1])?;
 
         Ok(())
     }
@@ -632,20 +993,22 @@ impl Store {
     pub fn archive(&self, node: &str, thread: &ThreadId) -> Result<()> {
         let conn = self.lock();
         let (kind, key) = thread_key(&conn, node, thread)?;
-        let newest: i64 = conn.query_row(
-            "SELECT coalesce(max(id), 0) FROM messages \
-             WHERE node_id = ?1 AND thread_kind = ?2 AND thread_key = ?3",
-            params![node, kind, key],
-            |r| r.get(0),
-        )?;
+        let newest: i64 = {
+            let mut stmt = conn.prepare_cached(
+                "SELECT coalesce(max(id), 0) FROM messages \
+                 WHERE node_id = ?1 AND thread_kind = ?2 AND thread_key = ?3",
+            )?;
 
-        conn.execute(
+            stmt.query_row(params![node, kind, key], |r| r.get(0))?
+        };
+        let mut stmt = conn.prepare_cached(
             "INSERT INTO thread_state(node_id, thread_kind, thread_key, last_read_id, archived_id) \
              VALUES(?1, ?2, ?3, ?4, ?4) \
              ON CONFLICT(node_id, thread_kind, thread_key) \
              DO UPDATE SET last_read_id = excluded.last_read_id, archived_id = excluded.archived_id",
-            params![node, kind, key, newest],
         )?;
+
+        stmt.execute(params![node, kind, key, newest])?;
 
         Ok(())
     }
@@ -658,12 +1021,12 @@ impl Store {
     pub fn unarchive(&self, node: &str, thread: &ThreadId) -> Result<()> {
         let conn = self.lock();
         let (kind, key) = thread_key(&conn, node, thread)?;
-
-        conn.execute(
+        let mut stmt = conn.prepare_cached(
             "UPDATE thread_state SET archived_id = 0 \
              WHERE node_id = ?1 AND thread_kind = ?2 AND thread_key = ?3",
-            params![node, kind, key],
         )?;
+
+        stmt.execute(params![node, kind, key])?;
 
         Ok(())
     }
@@ -696,10 +1059,14 @@ impl Store {
     ///
     /// Returns [`Error::Db`] on SQLite failure.
     pub fn notify_mode(&self, node: &str, thread: &ThreadId) -> Result<NotifyMode> {
-        let conn = self.lock();
-        let (kind, key) = thread_key(&conn, node, thread)?;
+        let mut conn = self.lock_read();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        let (kind, key) = thread_key(&tx, node, thread)?;
+        let mode = read_notify(&tx, node, kind, &key)?;
 
-        Ok(read_notify(&conn, node, kind, &key)?)
+        tx.commit()?;
+
+        Ok(mode)
     }
 
     /// Sets the notification mode of `thread`, keeping its read marker.
@@ -710,14 +1077,14 @@ impl Store {
     pub fn set_notify(&self, node: &str, thread: &ThreadId, mode: NotifyMode) -> Result<()> {
         let conn = self.lock();
         let (kind, key) = thread_key(&conn, node, thread)?;
-
-        conn.execute(
+        let mut stmt = conn.prepare_cached(
             "INSERT INTO thread_state(node_id, thread_kind, thread_key, last_read_id, notify) \
              VALUES(?1, ?2, ?3, 0, ?4) \
              ON CONFLICT(node_id, thread_kind, thread_key) \
              DO UPDATE SET notify = excluded.notify",
-            params![node, kind, key, notify_str(mode)],
         )?;
+
+        stmt.execute(params![node, kind, key, notify_str(mode)])?;
 
         Ok(())
     }
@@ -730,25 +1097,26 @@ impl Store {
     ///
     /// Returns [`Error::Db`] on SQLite failure.
     pub fn unread_incoming(&self, node: &str, thread: &ThreadId) -> Result<Vec<Message>> {
-        let conn = self.lock();
-        let (kind, key) = thread_key(&conn, node, thread)?;
+        let mut conn = self.lock_read();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        let (kind, key) = thread_key(&tx, node, thread)?;
 
-        if row_thread(&conn, node, kind, &key)?.as_ref() != Some(thread) {
+        if row_thread(&tx, node, kind, &key)?.as_ref() != Some(thread) {
             return Ok(Vec::new());
         }
 
-        let mut stmt = conn.prepare(&format!(
-            "SELECT {MESSAGE_COLS} FROM messages \
-             WHERE node_id = ?1 AND thread_kind = ?2 AND thread_key = ?3 AND direction = 'in' \
-             AND id > coalesce((SELECT last_read_id FROM thread_state \
-             WHERE node_id = ?1 AND thread_kind = ?2 AND thread_key = ?3), 0) \
-             ORDER BY id"
-        ))?;
-        let rows = stmt.query_map(params![node, kind, key], |r| {
-            message_from_row(r, thread.clone())
-        })?;
+        let messages = {
+            let mut stmt = tx.prepare_cached(UNREAD_INCOMING_SQL)?;
+            let rows = stmt.query_map(params![node, kind, key], |r| {
+                message_from_row(r, thread.clone())
+            })?;
 
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+
+        tx.commit()?;
+
+        Ok(messages)
     }
 
     /// Counts unread incoming messages in contact threads and stored channels.
@@ -757,27 +1125,35 @@ impl Store {
     ///
     /// Returns [`Error::Db`] on SQLite failure.
     pub fn unread_total(&self, node: &str) -> Result<u32> {
-        Ok(self.lock().query_row(
-            "SELECT count(*) FROM messages m WHERE m.node_id = ?1 AND m.direction = 'in' \
-             AND m.id > coalesce((SELECT s.last_read_id FROM thread_state s \
-             WHERE s.node_id = m.node_id AND s.thread_kind = m.thread_kind \
-             AND s.thread_key = m.thread_key), 0) \
-             AND (m.thread_kind = 'contact' OR m.thread_key IN \
-             (SELECT secret_hex FROM channels WHERE node_id = m.node_id))",
-            params![node],
-            |r| r.get(0),
-        )?)
+        let conn = self.lock_read();
+        let mut stmt = conn.prepare_cached(
+            "SELECT count(*) \
+             FROM messages m \
+             LEFT JOIN thread_state s \
+               ON s.node_id = m.node_id AND s.thread_kind = m.thread_kind \
+               AND s.thread_key = m.thread_key \
+             WHERE m.node_id = ?1 AND m.direction = 'in' \
+               AND m.id > coalesce(s.last_read_id, 0) \
+               AND (m.thread_kind = 'contact' \
+                    OR m.thread_key IN (SELECT secret_hex FROM channels WHERE node_id = ?1))",
+        )?;
+
+        Ok(stmt.query_row(params![node], |r| r.get(0))?)
     }
 }
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
 
-/// Column list matching [`message_from_row`].
-const MESSAGE_COLS: &str =
-    "id, direction, sender, text, sender_ts, received_at, path_len, snr, status";
+/// Latest message metadata returned by the bulk thread-summary query.
+struct LatestRow {
+    id: i64,
+    sender: Option<String>,
+    text: String,
+    received_at: i64,
+}
 
 /// Creates the schema in a fresh database, or checks the version of an
-/// existing one.
+/// existing one, and ensures composite indexes exist.
 fn init_schema(conn: &mut Connection) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
@@ -837,6 +1213,7 @@ fn init_schema(conn: &mut Connection) -> Result<()> {
         }
     }
 
+    tx.execute_batch(INDEXES)?;
     tx.commit()?;
 
     Ok(())
@@ -851,7 +1228,7 @@ fn now_secs() -> i64 {
 
 /// Writes contacts with upsert semantics inside an open transaction.
 fn write_contacts(conn: &Connection, node: &str, contacts: &[Contact]) -> Result<()> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "INSERT INTO contacts(node_id, public_key, name, kind, path_len, last_advert, lat, lon, \
          last_modified) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
          ON CONFLICT(node_id, public_key) DO UPDATE SET name = excluded.name, \
@@ -876,13 +1253,93 @@ fn write_contacts(conn: &Connection, node: &str, contacts: &[Contact]) -> Result
     Ok(())
 }
 
+/// Builds a [`Contact`] from a row selecting all eight contact columns.
+fn contact_from_row(r: &Row<'_>) -> rusqlite::Result<Contact> {
+    Ok(Contact {
+        public_key: r.get(0)?,
+        name: r.get(1)?,
+        kind: ContactKind::from_u8(r.get(2)?),
+        path_len: r.get(3)?,
+        last_advert: r.get(4)?,
+        lat: r.get(5)?,
+        lon: r.get(6)?,
+        last_modified: r.get(7)?,
+    })
+}
+
+/// Reads `(public_key, name)` of every contact of `node`, ordered by
+/// `public_key` for binary-search prefix lookup.
+fn read_contact_names(conn: &Connection, node: &str) -> Result<Vec<(String, String)>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT public_key, name FROM contacts WHERE node_id = ?1 ORDER BY public_key",
+    )?;
+    let rows = stmt.query_map(params![node], |r| Ok((r.get(0)?, r.get(1)?)))?;
+
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Looks up the first contact name whose `public_key` begins with `prefix` in a
+/// slice sorted by `public_key`.
+fn lookup_contact_name<'a>(contacts: &'a [(String, String)], prefix: &str) -> Option<&'a str> {
+    if prefix.is_empty() {
+        return None;
+    }
+
+    let idx = contacts.partition_point(|(k, _)| k.as_str() < prefix);
+
+    contacts
+        .get(idx)
+        .filter(|(k, _)| k.starts_with(prefix))
+        .map(|(_, name)| name.as_str())
+}
+
+/// Computes the exclusive UTF-8 text upper bound for prefix range queries, or
+/// `None` when every character in `prefix` is [`char::MAX`].
+fn prefix_upper_bound(prefix: &str) -> Option<String> {
+    for (byte_idx, c) in prefix.char_indices().rev() {
+        let scalar = u32::from(c);
+
+        if scalar < u32::from(char::MAX) {
+            let next = match scalar + 1 {
+                0xD800 => 0xE000,
+                v => v,
+            };
+
+            if let Some(next_char) = char::from_u32(next) {
+                let mut bound = String::with_capacity(byte_idx + next_char.len_utf8());
+
+                bound.push_str(&prefix[..byte_idx]);
+                bound.push(next_char);
+
+                return Some(bound);
+            }
+        }
+    }
+
+    None
+}
+
 /// Reads `(idx, name, secret_hex)` of every stored channel, by slot.
 fn stored_channels(conn: &Connection, node: &str) -> Result<Vec<(u8, String, String)>> {
-    let mut stmt =
-        conn.prepare("SELECT idx, name, secret_hex FROM channels WHERE node_id = ?1 ORDER BY idx")?;
+    let mut stmt = conn.prepare_cached(
+        "SELECT idx, name, secret_hex FROM channels WHERE node_id = ?1 ORDER BY idx",
+    )?;
     let rows = stmt.query_map(params![node], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
 
     Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Decodes raw `(idx, name, secret_hex)` channel rows into [`Channel`] values.
+fn parse_stored_channels(rows: Vec<(u8, String, String)>) -> Result<Vec<Channel>> {
+    rows.into_iter()
+        .map(|(idx, name, secret_hex)| {
+            Ok(Channel {
+                idx,
+                name,
+                secret: text::parse_secret(&secret_hex)?,
+            })
+        })
+        .collect()
 }
 
 /// Resolves a thread to its stored `(thread_kind, thread_key)`.
@@ -893,12 +1350,10 @@ fn thread_key(conn: &Connection, node: &str, thread: &ThreadId) -> Result<(&'sta
     let ThreadId::Channel(idx) = thread else {
         return Ok((thread.kind(), thread.key()));
     };
-    let secret: Option<String> = conn
-        .query_row(
-            "SELECT secret_hex FROM channels WHERE node_id = ?1 AND idx = ?2",
-            params![node, idx],
-            |r| r.get(0),
-        )
+    let mut stmt =
+        conn.prepare_cached("SELECT secret_hex FROM channels WHERE node_id = ?1 AND idx = ?2")?;
+    let secret: Option<String> = stmt
+        .query_row(params![node, idx], |r| r.get(0))
         .optional()?;
 
     Ok((
@@ -952,7 +1407,7 @@ fn escape_like(text: &str) -> String {
     escaped
 }
 
-/// Builds a [`Message`] from [`MESSAGE_COLS`] and an already-known thread.
+/// Builds a [`Message`] from `message_cols!()` and an already-known thread.
 fn message_from_row(r: &Row<'_>, thread: ThreadId) -> rusqlite::Result<Message> {
     let direction: String = r.get(1)?;
     let status: String = r.get(8)?;
@@ -1007,6 +1462,16 @@ fn notify_str(mode: NotifyMode) -> &'static str {
     }
 }
 
+/// Parses a stored notification mode string; unknown values map to
+/// [`NotifyMode::Default`].
+fn parse_notify(stored: &str) -> NotifyMode {
+    match stored {
+        "all" => NotifyMode::All,
+        "mute" => NotifyMode::Mute,
+        _ => NotifyMode::Default,
+    }
+}
+
 /// Reads the stored mode of a conversation key; any unknown stored value
 /// reads as [`NotifyMode::Default`].
 fn read_notify(
@@ -1015,73 +1480,15 @@ fn read_notify(
     kind: &str,
     key: &str,
 ) -> rusqlite::Result<NotifyMode> {
-    let stored: Option<String> = conn
-        .query_row(
-            "SELECT notify FROM thread_state \
-             WHERE node_id = ?1 AND thread_kind = ?2 AND thread_key = ?3",
-            params![node, kind, key],
-            |r| r.get(0),
-        )
-        .optional()?;
-
-    Ok(match stored.as_deref() {
-        Some("all") => NotifyMode::All,
-        Some("mute") => NotifyMode::Mute,
-        _ => NotifyMode::Default,
-    })
-}
-
-/// Finds the name of the contact whose public key starts with `prefix`.
-fn contact_name(conn: &Connection, node: &str, prefix: &str) -> Result<Option<String>> {
-    Ok(conn
-        .query_row(
-            "SELECT name FROM contacts WHERE node_id = ?1 \
-             AND substr(public_key, 1, length(?2)) = ?2 ORDER BY public_key LIMIT 1",
-            params![node, prefix],
-            |r| r.get(0),
-        )
-        .optional()?)
-}
-
-/// Builds the list row for one conversation key.
-fn summarize(
-    conn: &Connection,
-    node: &str,
-    thread: ThreadId,
-    kind: &str,
-    key: &str,
-    title: String,
-) -> Result<ThreadSummary> {
-    let last: Option<(String, i64)> = conn
-        .query_row(
-            "SELECT text, received_at FROM messages \
-             WHERE node_id = ?1 AND thread_kind = ?2 AND thread_key = ?3 \
-             ORDER BY id DESC LIMIT 1",
-            params![node, kind, key],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
-    let unread: u32 = conn.query_row(
-        "SELECT count(*) FROM messages WHERE node_id = ?1 AND thread_kind = ?2 \
-         AND thread_key = ?3 AND direction = 'in' AND id > coalesce((SELECT last_read_id \
-         FROM thread_state WHERE node_id = ?1 AND thread_kind = ?2 AND thread_key = ?3), 0)",
-        params![node, kind, key],
-        |r| r.get(0),
+    let mut stmt = conn.prepare_cached(
+        "SELECT notify FROM thread_state \
+         WHERE node_id = ?1 AND thread_kind = ?2 AND thread_key = ?3",
     )?;
-    let (last_text, last_at) = match last {
-        Some((text, at)) => (Some(text), Some(at)),
-        None => (None, None),
-    };
+    let stored: Option<String> = stmt
+        .query_row(params![node, kind, key], |r| r.get(0))
+        .optional()?;
 
-    Ok(ThreadSummary {
-        thread,
-        title,
-        last_text,
-        last_at,
-        unread,
-        notify: read_notify(conn, node, kind, key)?,
-        archived: false,
-    })
+    Ok(stored.as_deref().map_or(NotifyMode::Default, parse_notify))
 }
 
 #[cfg(test)]
@@ -1532,6 +1939,821 @@ mod tests {
 
             assert_eq!(s.messages(NODE, &slot, 10).unwrap().len(), 1);
             assert_eq!(s.message(NODE, id).unwrap().unwrap().thread, slot);
+        }
+    }
+
+    mod perf {
+        use std::sync::mpsc;
+        use std::thread;
+        use std::time::Duration;
+
+        use super::*;
+
+        const OTHER: &str = "bb00000000000000000000000000000000000000000000000000000000000000";
+
+        fn msg(
+            thread: ThreadId,
+            direction: Direction,
+            sender: Option<&str>,
+            text: &str,
+            ts: u32,
+        ) -> NewMessage {
+            NewMessage {
+                thread,
+                direction,
+                sender: sender.map(str::to_string),
+                text: text.into(),
+                sender_ts: ts,
+                received_at: i64::from(ts) + 100,
+                path_len: Some(2),
+                snr: Some(6.5),
+                status: match direction {
+                    Direction::In => DeliveryStatus::Received,
+                    Direction::Out => DeliveryStatus::Sent,
+                },
+            }
+        }
+
+        fn make_contact(key_prefix: &str, suffix: char, name: &str, last_advert: u32) -> Contact {
+            let mut public_key = key_prefix.to_string();
+
+            while public_key.len() < 64 {
+                public_key.push(suffix);
+            }
+
+            Contact {
+                public_key,
+                name: name.into(),
+                kind: ContactKind::Chat,
+                path_len: 1,
+                last_advert,
+                lat: 12_345,
+                lon: -67_890,
+                last_modified: last_advert,
+            }
+        }
+
+        fn explain_plan(conn: &Connection, sql: &str, params: impl rusqlite::Params) -> String {
+            let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let details: Vec<String> = stmt
+                .query_map(params, |r| r.get::<_, String>(3))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect();
+
+            details.join("\n")
+        }
+
+        #[test]
+        fn query_plans_avoid_temp_btree() {
+            let s = Store::open_memory().unwrap();
+            let secret = [0x11; 16];
+            let secret_hex = text::to_hex(&secret);
+
+            s.replace_channels(
+                NODE,
+                &[Channel {
+                    idx: 0,
+                    name: "#general".into(),
+                    secret,
+                }],
+            )
+            .unwrap();
+            s.replace_channels(
+                OTHER,
+                &[Channel {
+                    idx: 0,
+                    name: "#other".into(),
+                    secret: [0x22; 16],
+                }],
+            )
+            .unwrap();
+
+            for ts in 1..=20 {
+                s.insert_message(
+                    NODE,
+                    &msg(
+                        ThreadId::Channel(0),
+                        Direction::In,
+                        Some("Al"),
+                        "needle",
+                        ts,
+                    ),
+                )
+                .unwrap();
+                s.insert_message(
+                    OTHER,
+                    &msg(
+                        ThreadId::Channel(0),
+                        Direction::In,
+                        Some("Bo"),
+                        "needle",
+                        ts,
+                    ),
+                )
+                .unwrap();
+            }
+
+            let conn = s.lock_read();
+            let messages_plan = explain_plan(
+                &conn,
+                MESSAGES_SQL,
+                params![NODE, "channel", secret_hex, 50u32],
+            );
+            let search_plan = explain_plan(&conn, SEARCH_SQL, params![NODE, "%needle%"]);
+            let unread_plan = explain_plan(
+                &conn,
+                UNREAD_INCOMING_SQL,
+                params![NODE, "channel", secret_hex],
+            );
+
+            assert!(
+                !messages_plan.contains("USE TEMP B-TREE FOR ORDER BY")
+                    && messages_plan.contains("messages_thread_id"),
+                "messages() plan did not use messages_thread_id without temp B-tree:\n{messages_plan}"
+            );
+            assert!(
+                !search_plan.contains("USE TEMP B-TREE FOR ORDER BY")
+                    && search_plan.contains("messages_node_id"),
+                "search() plan did not use messages_node_id without temp B-tree:\n{search_plan}"
+            );
+            assert!(
+                !unread_plan.contains("USE TEMP B-TREE FOR ORDER BY")
+                    && unread_plan.contains("messages_thread_dir_id"),
+                "unread_incoming() plan did not use messages_thread_dir_id without temp B-tree:\n{unread_plan}"
+            );
+        }
+
+        #[test]
+        fn migrates_v3_file_to_add_indexes_and_keeps_schema_v3() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("legacy_v3.db");
+            let peer = "0a0b0c0d0e0f";
+
+            {
+                let conn = Connection::open(&path).unwrap();
+                conn.execute_batch("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT);")
+                    .unwrap();
+                conn.execute_batch(SCHEMA).unwrap();
+                conn.execute(
+                    "INSERT INTO meta(key, value) VALUES('schema_version', '3')",
+                    [],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO messages(node_id, thread_kind, thread_key, direction, sender, \
+                     text, sender_ts, received_at, status) \
+                     VALUES(?1, 'contact', ?2, 'in', NULL, 'kept message', 10, 20, 'received')",
+                    params![NODE, peer],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO messages(node_id, thread_kind, thread_key, direction, sender, \
+                     text, sender_ts, received_at, status) \
+                     VALUES(?1, 'contact', ?2, 'in', NULL, 'other node', 11, 21, 'received')",
+                    params![OTHER, peer],
+                )
+                .unwrap();
+            }
+
+            let store = Store::open(&path).unwrap();
+            let dm = ThreadId::Contact(peer.into());
+            let msgs = store.messages(NODE, &dm, 10).unwrap();
+
+            assert_eq!(msgs.len(), 1);
+            assert_eq!(msgs[0].text, "kept message");
+
+            let conn = store.lock_read();
+            let version: String = conn
+                .query_row(
+                    "SELECT value FROM meta WHERE key = 'schema_version'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(version, "3");
+
+            let mut stmt = conn
+                .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = ?1")
+                .unwrap();
+            for index_name in [
+                "messages_thread_id",
+                "messages_thread_dir_id",
+                "messages_node_id",
+            ] {
+                let found: Option<String> = stmt
+                    .query_row(params![index_name], |r| r.get(0))
+                    .optional()
+                    .unwrap();
+                assert_eq!(
+                    found.as_deref(),
+                    Some(index_name),
+                    "missing migrated index {index_name}"
+                );
+            }
+        }
+
+        #[test]
+        fn read_connection_does_not_block_on_write_lock() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("concurrent.db");
+            let store = Store::open(&path).unwrap();
+
+            store
+                .replace_channels(
+                    NODE,
+                    &[Channel {
+                        idx: 0,
+                        name: "#pub".into(),
+                        secret: [1; 16],
+                    }],
+                )
+                .unwrap();
+            store
+                .replace_channels(
+                    OTHER,
+                    &[Channel {
+                        idx: 0,
+                        name: "#other".into(),
+                        secret: [1; 16],
+                    }],
+                )
+                .unwrap();
+            store
+                .insert_message(
+                    NODE,
+                    &msg(ThreadId::Channel(0), Direction::In, Some("Al"), "hello", 1),
+                )
+                .unwrap();
+            store
+                .insert_message(
+                    OTHER,
+                    &msg(
+                        ThreadId::Channel(0),
+                        Direction::In,
+                        Some("Eve"),
+                        "competing",
+                        2,
+                    ),
+                )
+                .unwrap();
+
+            let write_guard = store.lock();
+
+            let (tx_a, rx_a) = mpsc::channel();
+            let store_a = store.clone();
+            let handle_a = thread::spawn(move || {
+                let res = store_a.messages(NODE, &ThreadId::Channel(0), 10);
+                let _ = tx_a.send(res);
+            });
+
+            let (tx_b, rx_b) = mpsc::channel();
+            let store_b = store.clone();
+            let handle_b = thread::spawn(move || {
+                let res = store_b.threads(NODE);
+                let _ = tx_b.send(res);
+            });
+
+            let res_a = rx_a.recv_timeout(Duration::from_secs(2));
+            let res_b = rx_b.recv_timeout(Duration::from_secs(2));
+
+            drop(write_guard);
+            handle_a.join().unwrap();
+            handle_b.join().unwrap();
+
+            let msgs = res_a
+                .expect("messages() blocked while write lock was held")
+                .unwrap();
+            assert_eq!(msgs.len(), 1);
+            assert_eq!(msgs[0].text, "hello");
+
+            let threads = res_b
+                .expect("threads() blocked while write lock was held")
+                .unwrap();
+            assert_eq!(threads.len(), 1);
+            assert_eq!(threads[0].title, "#pub");
+            assert_eq!(threads[0].last_text.as_deref(), Some("hello"));
+            assert_eq!(threads[0].last_sender.as_deref(), Some("Al"));
+        }
+
+        #[test]
+        fn concurrent_write_preserves_threads_snapshot_consistency() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("snapshot.db");
+            let store = Store::open(&path).unwrap();
+
+            store
+                .replace_channels(
+                    NODE,
+                    &[Channel {
+                        idx: 0,
+                        name: "#pub".into(),
+                        secret: [1; 16],
+                    }],
+                )
+                .unwrap();
+            store
+                .replace_channels(
+                    OTHER,
+                    &[Channel {
+                        idx: 0,
+                        name: "#other".into(),
+                        secret: [1; 16],
+                    }],
+                )
+                .unwrap();
+            store
+                .insert_message(
+                    OTHER,
+                    &msg(
+                        ThreadId::Channel(0),
+                        Direction::In,
+                        Some("Eve"),
+                        "other node noise",
+                        1,
+                    ),
+                )
+                .unwrap();
+
+            let (paused_tx, paused_rx) = mpsc::channel();
+            let (resume_tx, resume_rx) = mpsc::channel();
+            let store_w = store.clone();
+            let worker = thread::spawn(move || {
+                store_w.threads_with_hook(NODE, move || {
+                    let _ = paused_tx.send(());
+                    let _ = resume_rx.recv_timeout(Duration::from_secs(5));
+                })
+            });
+
+            let paused = paused_rx.recv_timeout(Duration::from_secs(5));
+            let committed_id = store
+                .insert_message(
+                    NODE,
+                    &msg(
+                        ThreadId::Channel(0),
+                        Direction::In,
+                        Some("Al"),
+                        "first beacon",
+                        10,
+                    ),
+                )
+                .unwrap();
+
+            let _ = resume_tx.send(());
+            let worker_res = worker.join().unwrap();
+
+            assert!(paused.is_ok(), "worker did not reach after_latest hook");
+            assert!(committed_id.is_some());
+
+            let snapshot_threads = worker_res.unwrap();
+            assert_eq!(snapshot_threads.len(), 1);
+            assert_eq!(snapshot_threads[0].thread, ThreadId::Channel(0));
+            assert_eq!(snapshot_threads[0].last_text, None);
+            assert_eq!(snapshot_threads[0].last_sender, None);
+            assert_eq!(snapshot_threads[0].unread, 0);
+
+            // A fresh read after the write sees the committed message.
+            let after = store.threads(NODE).unwrap();
+            assert_eq!(after[0].last_text.as_deref(), Some("first beacon"));
+            assert_eq!(after[0].unread, 1);
+
+            // Verify search_snapshot returns consistent title + channel_secret,
+            // excludes competing nodes and replaced channels, and returns channels on blank query.
+            let dm_prefix = "0a0b0c0d0e0f";
+            store
+                .replace_contacts(NODE, &[make_contact(dm_prefix, '1', "Alice", 50)])
+                .unwrap();
+            store
+                .insert_message(
+                    NODE,
+                    &msg(
+                        ThreadId::Contact(dm_prefix.into()),
+                        Direction::In,
+                        None,
+                        "dm beacon",
+                        11,
+                    ),
+                )
+                .unwrap();
+            store
+                .insert_message(
+                    OTHER,
+                    &msg(
+                        ThreadId::Channel(0),
+                        Direction::In,
+                        Some("Eve"),
+                        "competing beacon",
+                        12,
+                    ),
+                )
+                .unwrap();
+
+            // Insert into a channel that is then replaced so it becomes hidden.
+            store
+                .replace_channels(
+                    NODE,
+                    &[
+                        Channel {
+                            idx: 0,
+                            name: "#pub".into(),
+                            secret: [1; 16],
+                        },
+                        Channel {
+                            idx: 1,
+                            name: "#old".into(),
+                            secret: [9; 16],
+                        },
+                    ],
+                )
+                .unwrap();
+            store
+                .insert_message(
+                    NODE,
+                    &msg(
+                        ThreadId::Channel(1),
+                        Direction::In,
+                        Some("Al"),
+                        "old beacon",
+                        13,
+                    ),
+                )
+                .unwrap();
+            store
+                .replace_channels(
+                    NODE,
+                    &[
+                        Channel {
+                            idx: 0,
+                            name: "#pub".into(),
+                            secret: [1; 16],
+                        },
+                        Channel {
+                            idx: 1,
+                            name: "#new".into(),
+                            secret: [8; 16],
+                        },
+                    ],
+                )
+                .unwrap();
+
+            let blank = store.search_snapshot(NODE, "   ", 10).unwrap();
+            assert!(blank.hits.is_empty());
+            assert_eq!(blank.channels.len(), 2);
+
+            let snap = store.search_snapshot(NODE, "beacon", 10).unwrap();
+            assert_eq!(snap.channels.len(), 2);
+            assert_eq!(snap.hits.len(), 2);
+
+            // Newest first: DM hit then channel 0 hit (old channel 1 & OTHER excluded).
+            assert_eq!(snap.hits[0].message.text, "dm beacon");
+            assert_eq!(snap.hits[0].title, "Alice");
+            assert_eq!(snap.hits[0].channel_secret, None);
+
+            assert_eq!(snap.hits[1].message.text, "first beacon");
+            assert_eq!(snap.hits[1].title, "#pub");
+            assert_eq!(snap.hits[1].channel_secret, Some([1; 16]));
+        }
+
+        #[test]
+        fn threads_populates_last_sender_and_preserves_contact_prefix_order() {
+            let s = Store::open_memory().unwrap();
+            let prefix = "a1b2c3d4e5f6";
+            let archived_prefix = "c3c3c3c3c3c3";
+
+            s.replace_channels(
+                NODE,
+                &[
+                    Channel {
+                        idx: 0,
+                        name: "#empty".into(),
+                        secret: [1; 16],
+                    },
+                    Channel {
+                        idx: 1,
+                        name: "#chat".into(),
+                        secret: [2; 16],
+                    },
+                ],
+            )
+            .unwrap();
+            s.replace_channels(
+                OTHER,
+                &[Channel {
+                    idx: 1,
+                    name: "#chat".into(),
+                    secret: [2; 16],
+                }],
+            )
+            .unwrap();
+
+            // Competing contact with a higher public_key has a lexicographically earlier name.
+            s.replace_contacts(
+                NODE,
+                &[
+                    make_contact(prefix, 'f', "Aaron", 999),
+                    make_contact(prefix, '0', "Zoe", 10),
+                ],
+            )
+            .unwrap();
+            s.replace_contacts(OTHER, &[make_contact(prefix, '0', "Intruder", 1)])
+                .unwrap();
+
+            s.insert_message(
+                NODE,
+                &msg(ThreadId::Channel(1), Direction::In, Some("Bo"), "first", 10),
+            )
+            .unwrap();
+            s.insert_message(
+                NODE,
+                &msg(
+                    ThreadId::Channel(1),
+                    Direction::In,
+                    Some("Al"),
+                    "second",
+                    20,
+                ),
+            )
+            .unwrap();
+            // Competing node writes a newer message to the same channel secret.
+            s.insert_message(
+                OTHER,
+                &msg(
+                    ThreadId::Channel(1),
+                    Direction::In,
+                    Some("Eve"),
+                    "other-newest",
+                    30,
+                ),
+            )
+            .unwrap();
+
+            s.insert_message(
+                NODE,
+                &msg(
+                    ThreadId::Contact(prefix.into()),
+                    Direction::In,
+                    None,
+                    "dm body",
+                    25,
+                ),
+            )
+            .unwrap();
+            s.insert_message(
+                NODE,
+                &msg(
+                    ThreadId::Contact(archived_prefix.into()),
+                    Direction::In,
+                    None,
+                    "old dm",
+                    5,
+                ),
+            )
+            .unwrap();
+            s.archive(NODE, &ThreadId::Contact(archived_prefix.into()))
+                .unwrap();
+
+            let threads = s.threads(NODE).unwrap();
+            assert_eq!(threads.len(), 4);
+
+            // Channel 0: empty.
+            assert_eq!(threads[0].thread, ThreadId::Channel(0));
+            assert_eq!(threads[0].last_sender, None);
+            assert_eq!(threads[0].last_text, None);
+            assert_eq!(threads[0].unread, 0);
+            assert!(!threads[0].archived);
+
+            // Channel 1: newest message is from "Al", unaffected by OTHER's "Eve".
+            assert_eq!(threads[1].thread, ThreadId::Channel(1));
+            assert_eq!(threads[1].last_sender.as_deref(), Some("Al"));
+            assert_eq!(threads[1].last_text.as_deref(), Some("second"));
+            assert_eq!(threads[1].unread, 2);
+            assert!(!threads[1].archived);
+
+            // Contact thread 1: resolves lowest public_key ("Zoe"), not "Aaron".
+            assert_eq!(threads[2].thread, ThreadId::Contact(prefix.into()));
+            assert_eq!(threads[2].title, "Zoe");
+            assert_eq!(threads[2].last_sender, None);
+            assert_eq!(threads[2].last_text.as_deref(), Some("dm body"));
+            assert_eq!(threads[2].unread, 1);
+            assert!(!threads[2].archived);
+
+            // Contact thread 2: archived, unknown contact falls back to raw prefix.
+            assert_eq!(threads[3].thread, ThreadId::Contact(archived_prefix.into()));
+            assert_eq!(threads[3].title, archived_prefix);
+            assert_eq!(threads[3].last_sender, None);
+            assert_eq!(threads[3].unread, 0);
+            assert!(threads[3].archived);
+        }
+
+        #[test]
+        fn channel_and_contact_by_prefix_contracts() {
+            let s = Store::open_memory().unwrap();
+            let ch_node = Channel {
+                idx: 2,
+                name: "#local".into(),
+                secret: [0xaa; 16],
+            };
+            let ch_other_same_slot = Channel {
+                idx: 2,
+                name: "#remote".into(),
+                secret: [0xbb; 16],
+            };
+            let ch_other_only = Channel {
+                idx: 3,
+                name: "#remote-only".into(),
+                secret: [0xcc; 16],
+            };
+
+            s.replace_channels(NODE, std::slice::from_ref(&ch_node))
+                .unwrap();
+            s.replace_channels(OTHER, &[ch_other_same_slot, ch_other_only])
+                .unwrap();
+
+            assert_eq!(s.channel(NODE, 2).unwrap(), Some(ch_node));
+            assert_eq!(s.channel(NODE, 3).unwrap(), None);
+            assert_eq!(s.channel("", 2).unwrap(), None);
+            assert_eq!(s.channel("   ", 2).unwrap(), None);
+
+            let prefix = "0a0b0c0d0e0f";
+            let c_low = make_contact(&format!("{prefix}1"), '0', "Zelda", 10);
+            let c_high = make_contact(&format!("{prefix}2"), '0', "Aaron", 999);
+            let c_other_lower = make_contact(&format!("{prefix}0"), '0', "OtherLow", 1);
+
+            s.replace_contacts(NODE, &[c_high.clone(), c_low.clone()])
+                .unwrap();
+            s.replace_contacts(OTHER, &[c_other_lower]).unwrap();
+
+            assert_eq!(s.contact_by_prefix(NODE, "").unwrap(), None);
+            assert_eq!(s.contact_by_prefix(NODE, "  ").unwrap(), None);
+            assert_eq!(s.contact_by_prefix(NODE, "ÿ").unwrap(), None);
+            assert_eq!(s.contact_by_prefix(NODE, "\u{10FFFF}").unwrap(), None);
+            assert_eq!(
+                s.contact_by_prefix(NODE, &c_high.public_key).unwrap(),
+                Some(c_high)
+            );
+            assert_eq!(s.contact_by_prefix(NODE, prefix).unwrap(), Some(c_low));
+
+            // Verify UTF-8 upper-bound edge cases directly.
+            assert_eq!(prefix_upper_bound("ÿ").as_deref(), Some("\u{0100}"));
+            assert_eq!(prefix_upper_bound("\u{D7FF}").as_deref(), Some("\u{E000}"));
+            assert_eq!(prefix_upper_bound("a\u{10FFFF}").as_deref(), Some("b"));
+            assert_eq!(prefix_upper_bound("\u{10FFFF}"), None);
+        }
+
+        #[test]
+        fn has_older_messages_contracts() {
+            let s = Store::open_memory().unwrap();
+            let dm = ThreadId::Contact("a1a1a1a1a1a1".into());
+            let other_dm = ThreadId::Contact("b2b2b2b2b2b2".into());
+
+            // Empty thread.
+            assert!(!s.has_older_messages(NODE, &dm, 100).unwrap());
+
+            // Malformed raw empty-key row must still yield false for Contact("").
+            s.lock()
+                .execute(
+                    "INSERT INTO messages(node_id, thread_kind, thread_key, direction, sender, \
+                     text, sender_ts, received_at, status) \
+                     VALUES(?1, 'contact', '', 'in', NULL, 'bad', 1, 1, 'received')",
+                    params![NODE],
+                )
+                .unwrap();
+            assert!(
+                !s.has_older_messages(NODE, &ThreadId::Contact(String::new()), i64::MAX)
+                    .unwrap()
+            );
+
+            // Older rows on OTHER node and another thread on NODE must not count.
+            s.insert_message(OTHER, &msg(dm.clone(), Direction::In, None, "other", 1))
+                .unwrap();
+            s.insert_message(
+                NODE,
+                &msg(other_dm.clone(), Direction::In, None, "other-thread", 2),
+            )
+            .unwrap();
+
+            let m1 = s
+                .insert_message(NODE, &msg(dm.clone(), Direction::In, None, "one", 3))
+                .unwrap()
+                .unwrap();
+            assert!(!s.has_older_messages(NODE, &dm, 0).unwrap());
+            assert!(!s.has_older_messages(NODE, &dm, -5).unwrap());
+            assert!(!s.has_older_messages(NODE, &dm, m1).unwrap());
+
+            let m2 = s
+                .insert_message(NODE, &msg(dm.clone(), Direction::In, None, "two", 4))
+                .unwrap()
+                .unwrap();
+            assert!(s.has_older_messages(NODE, &dm, m2).unwrap());
+            assert!(!s.has_older_messages(NODE, &dm, m1).unwrap());
+
+            // Unaddressable higher duplicate channel slot returns false.
+            s.replace_channels(
+                NODE,
+                &[
+                    Channel {
+                        idx: 1,
+                        name: "#a".into(),
+                        secret: [7; 16],
+                    },
+                    Channel {
+                        idx: 5,
+                        name: "#a-dup".into(),
+                        secret: [7; 16],
+                    },
+                ],
+            )
+            .unwrap();
+            let d1 = s
+                .insert_message(
+                    NODE,
+                    &msg(ThreadId::Channel(1), Direction::In, Some("Al"), "d1", 10),
+                )
+                .unwrap()
+                .unwrap();
+            let d2 = s
+                .insert_message(
+                    NODE,
+                    &msg(ThreadId::Channel(1), Direction::In, Some("Al"), "d2", 11),
+                )
+                .unwrap()
+                .unwrap();
+            assert!(d1 < d2);
+            assert!(
+                s.has_older_messages(NODE, &ThreadId::Channel(1), d2)
+                    .unwrap()
+            );
+            assert!(
+                !s.has_older_messages(NODE, &ThreadId::Channel(5), d2)
+                    .unwrap()
+            );
+
+            // Channel replacement in slot 0 checks the new occupant's history.
+            s.replace_channels(
+                NODE,
+                &[Channel {
+                    idx: 0,
+                    name: "#old".into(),
+                    secret: [1; 16],
+                }],
+            )
+            .unwrap();
+            let a1 = s
+                .insert_message(
+                    NODE,
+                    &msg(ThreadId::Channel(0), Direction::In, Some("Al"), "a1", 20),
+                )
+                .unwrap()
+                .unwrap();
+            let a2 = s
+                .insert_message(
+                    NODE,
+                    &msg(ThreadId::Channel(0), Direction::In, Some("Al"), "a2", 21),
+                )
+                .unwrap()
+                .unwrap();
+            assert!(a1 < a2);
+            assert!(
+                s.has_older_messages(NODE, &ThreadId::Channel(0), a2)
+                    .unwrap()
+            );
+
+            s.replace_channels(
+                NODE,
+                &[Channel {
+                    idx: 0,
+                    name: "#new".into(),
+                    secret: [2; 16],
+                }],
+            )
+            .unwrap();
+            assert!(
+                !s.has_older_messages(NODE, &ThreadId::Channel(0), a2)
+                    .unwrap()
+            );
+
+            let b1 = s
+                .insert_message(
+                    NODE,
+                    &msg(ThreadId::Channel(0), Direction::In, Some("Al"), "b1", 22),
+                )
+                .unwrap()
+                .unwrap();
+            assert!(
+                !s.has_older_messages(NODE, &ThreadId::Channel(0), b1)
+                    .unwrap()
+            );
+            let b2 = s
+                .insert_message(
+                    NODE,
+                    &msg(ThreadId::Channel(0), Direction::In, Some("Al"), "b2", 23),
+                )
+                .unwrap()
+                .unwrap();
+            assert!(
+                s.has_older_messages(NODE, &ThreadId::Channel(0), b2)
+                    .unwrap()
+            );
         }
     }
 }

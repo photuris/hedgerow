@@ -281,6 +281,7 @@ mod tests {
         ThreadSummary {
             thread,
             title: title.into(),
+            last_sender: None,
             last_text: None,
             last_at: None,
             unread: 0,

@@ -232,6 +232,8 @@ pub struct ThreadSummary {
     pub thread: ThreadId,
     /// Channel name, contact name, or the raw key when the contact is unknown.
     pub title: String,
+    /// Sender of the newest message, when present (channel messages).
+    pub last_sender: Option<String>,
     /// Body of the newest message.
     pub last_text: Option<String>,
     /// `received_at` of the newest message.
@@ -243,6 +245,27 @@ pub struct ThreadSummary {
     /// Whether the conversation is archived: a direct thread with no message
     /// since it was archived. Always `false` for a channel.
     pub archived: bool,
+}
+
+/// One search match together with its resolved display title and channel secret
+/// from the same store snapshot.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SearchHit {
+    /// Matched message with its resolved thread.
+    pub message: Message,
+    /// Conversation display title from the same SQLite snapshot.
+    pub title: String,
+    /// Secret of the channel slot when `message.thread` is a stored channel; `None` for contacts or empty slots.
+    pub channel_secret: Option<[u8; 16]>,
+}
+
+/// Search hits and the node's stored channels read from one SQLite snapshot.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SearchSnapshot {
+    /// Matching hits, newest first, up to `limit`.
+    pub hits: Vec<SearchHit>,
+    /// Stored channels of `node` from the same SQLite snapshot.
+    pub channels: Vec<Channel>,
 }
 
 /// When a conversation raises a desktop notification.
