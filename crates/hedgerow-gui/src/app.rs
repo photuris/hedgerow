@@ -1,13 +1,15 @@
 //! Root shell view, shared [`Ui`] state entity, GPUI actions, and boot
 //! configuration shared with `main`.
 
+use std::cell::RefCell;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gpui_kit::{
     AppContext as _, ClipboardItem, Context, Entity, FocusHandle, InteractiveElement as _,
-    IntoElement, KeyBinding, ParentElement as _, Render, ScrollHandle, Styled as _, Subscription,
-    Task, TestSupportExt as _, Window,
+    IntoElement, KeyBinding, ParentElement as _, Render, Styled as _, Subscription, Task,
+    TestSupportExt as _, Window,
     component::{
         ActiveTheme as _, IconName, Sizable as _,
         button::{Button, ButtonVariants as _},
@@ -18,7 +20,7 @@ use gpui_kit::{
     px,
 };
 use hedgerow_core::config::Config;
-use hedgerow_core::model::{Channel, NotifyMode, ThreadId};
+use hedgerow_core::model::{Channel, Contact, DeviceInfo, NotifyMode, ThreadId, ThreadSummary};
 use hedgerow_core::radio::FakeRadio;
 use hedgerow_core::session::{Command, ConnState, Connector, Guard, Session, Update};
 use hedgerow_core::store::Store;
@@ -34,6 +36,7 @@ use crate::views::{
     chat::Chat,
     contacts::{Contacts, ExportDialog},
     layers::LayerStack,
+    search::Search,
     settings::Settings,
     sidebar::Sidebar,
 };
@@ -354,6 +357,74 @@ pub fn now_secs() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
 
+/// Revision-keyed read snapshot of the store for render paths.
+#[derive(Default)]
+struct StoreCache {
+    /// `(node, revision)` that populated the snapshot; `None` before the first
+    /// read.
+    key: Option<(Option<String>, u64)>,
+    /// Thread summaries for `key`.
+    threads: Arc<Vec<ThreadSummary>>,
+    /// Stored channels for `key`.
+    channels: Arc<Vec<Channel>>,
+    /// Last stored device report for `key`.
+    stored_device: Option<DeviceInfo>,
+    /// Total unread incoming messages for `key`.
+    unread_total: u32,
+    /// Lazily loaded contacts for `key`, cleared whenever `key` changes.
+    contacts: Option<Arc<Vec<Contact>>>,
+    /// Number of times the core snapshot has refreshed from SQLite.
+    refreshes: u64,
+}
+
+/// One-shot post-snapshot pause gate used by UI tests to freeze a background
+/// search after `Store::search_snapshot` returns and before it delivers to
+/// [`Search`].
+#[cfg(test)]
+pub(crate) struct TestSearchGate {
+    /// Signalled immediately after `Store::search_snapshot` completes.
+    pub(crate) captured_tx: std::sync::mpsc::SyncSender<()>,
+    /// Blocks the background search worker until released by the test.
+    pub(crate) release_rx: std::sync::mpsc::Receiver<()>,
+}
+
+/// Test-side handle for [`TestSearchGate`]; releases the worker on [`Drop`] so
+/// a failing assertion never deadlocks the background thread.
+#[cfg(test)]
+pub(crate) struct TestSearchGateHandle {
+    /// Receives the post-snapshot signal from the background worker.
+    captured_rx: std::sync::mpsc::Receiver<()>,
+    /// Releases the paused worker when sent or dropped.
+    release_tx: Option<std::sync::mpsc::SyncSender<()>>,
+}
+
+#[cfg(test)]
+impl TestSearchGateHandle {
+    /// Waits until the gated background search has finished reading its
+    /// SQLite snapshot and is paused before delivery.
+    pub(crate) fn wait_captured(&self) {
+        self.captured_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("background search did not capture snapshot in time");
+    }
+
+    /// Releases the paused background search to return its frozen snapshot.
+    pub(crate) fn release(mut self) {
+        if let Some(tx) = self.release_tx.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestSearchGateHandle {
+    fn drop(&mut self) {
+        if let Some(tx) = self.release_tx.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
 /// Shared state held in one `Entity<Ui>` per window.
 pub struct Ui {
     /// The message store.
@@ -405,6 +476,11 @@ pub struct Ui {
     before_search: Option<View>,
     /// The view the settings replaced, which closing them brings back.
     before_settings: Option<View>,
+    /// Revision-keyed cache for render-time store reads.
+    cache: RefCell<StoreCache>,
+    /// Instance-scoped one-shot gate for deterministic async search tests.
+    #[cfg(test)]
+    search_gate: RefCell<Option<TestSearchGate>>,
     /// Foreground task draining session broadcast updates.
     updates_task: Option<Task<()>>,
     /// Timer task clearing the active toast after [`TOAST_SECS`].
@@ -461,9 +537,154 @@ impl Ui {
             opened: None,
             before_search: None,
             before_settings: None,
+            cache: RefCell::new(StoreCache::default()),
+            #[cfg(test)]
+            search_gate: RefCell::new(None),
             updates_task: None,
             toast_task: None,
         }
+    }
+
+    /// Populates the revision-keyed store cache if `(self.node, self.revision)`
+    /// differs from the cached key.
+    fn ensure_cache(&self) {
+        let want = (self.node.clone(), self.revision);
+
+        if self.cache.borrow().key.as_ref() == Some(&want) {
+            return;
+        }
+
+        let (threads, channels, stored_device, unread_total, queried) = match &self.node {
+            Some(node) => {
+                let threads = self.store.threads(node).unwrap_or_else(|e| {
+                    tracing::warn!("list threads: {e}");
+                    Vec::new()
+                });
+                let channels = self.store.channels(node).unwrap_or_else(|e| {
+                    tracing::warn!("list channels: {e}");
+                    Vec::new()
+                });
+                let stored_device = self.store.device(node).unwrap_or_else(|e| {
+                    tracing::warn!("read device: {e}");
+                    None
+                });
+                let unread_total = self.store.unread_total(node).unwrap_or_else(|e| {
+                    tracing::warn!("unread total: {e}");
+                    0
+                });
+
+                (
+                    Arc::new(threads),
+                    Arc::new(channels),
+                    stored_device,
+                    unread_total,
+                    true,
+                )
+            }
+            None => (Arc::new(Vec::new()), Arc::new(Vec::new()), None, 0, false),
+        };
+
+        let mut cache = self.cache.borrow_mut();
+
+        cache.key = Some(want);
+        cache.threads = threads;
+        cache.channels = channels;
+        cache.stored_device = stored_device;
+        cache.unread_total = unread_total;
+        cache.contacts = None;
+
+        if queried {
+            cache.refreshes += 1;
+        }
+    }
+
+    /// Cached thread summaries for the current `(node, revision)`.
+    pub fn cached_threads(&self) -> Arc<Vec<ThreadSummary>> {
+        self.ensure_cache();
+        Arc::clone(&self.cache.borrow().threads)
+    }
+
+    /// Cached channel slots for the current `(node, revision)`.
+    pub fn cached_channels(&self) -> Arc<Vec<Channel>> {
+        self.ensure_cache();
+        Arc::clone(&self.cache.borrow().channels)
+    }
+
+    /// Live device report when connected, otherwise the cached stored device
+    /// for the current `(node, revision)`.
+    pub fn cached_device(&self) -> Option<DeviceInfo> {
+        if let ConnState::Connected(device) = &self.state {
+            return Some(device.clone());
+        }
+
+        self.ensure_cache();
+        self.cache.borrow().stored_device.clone()
+    }
+
+    /// Cached unread message total for the current `(node, revision)`.
+    pub fn cached_unread_total(&self) -> u32 {
+        self.ensure_cache();
+        self.cache.borrow().unread_total
+    }
+
+    /// Lazily cached contacts for the current `(node, revision)`.
+    #[allow(dead_code, reason = "consumed by Contacts virtualization in Task 004")]
+    pub fn cached_contacts(&self) -> Arc<Vec<Contact>> {
+        self.ensure_cache();
+
+        if let Some(contacts) = self.cache.borrow().contacts.as_ref() {
+            return Arc::clone(contacts);
+        }
+
+        let contacts = match &self.node {
+            Some(node) => Arc::new(self.store.contacts(node).unwrap_or_else(|e| {
+                tracing::warn!("list contacts: {e}");
+                Vec::new()
+            })),
+            None => Arc::new(Vec::new()),
+        };
+
+        self.cache.borrow_mut().contacts = Some(Arc::clone(&contacts));
+
+        contacts
+    }
+
+    /// Resolves [`ChatTarget`] for `thread` against the cached channels for the
+    /// current `(node, revision)`.
+    pub(crate) fn cached_chat_target(&self, thread: ThreadId) -> ChatTarget {
+        ChatTarget::in_channels(&self.cached_channels(), self.node.clone(), thread)
+    }
+
+    /// Number of times the core [`StoreCache`] snapshot has refreshed from
+    /// SQLite.
+    #[cfg(test)]
+    pub fn cache_refreshes(&self) -> u64 {
+        self.cache.borrow().refreshes
+    }
+
+    /// Arms a one-shot post-snapshot pause gate on this [`Ui`] instance for
+    /// the next background search spawned by [`Search`].
+    #[cfg(test)]
+    pub(crate) fn arm_search_gate(&self) -> TestSearchGateHandle {
+        let (captured_tx, captured_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+
+        *self.search_gate.borrow_mut() = Some(TestSearchGate {
+            captured_tx,
+            release_rx,
+        });
+
+        TestSearchGateHandle {
+            captured_rx,
+            release_tx: Some(release_tx),
+        }
+    }
+
+    /// Consumes the armed [`TestSearchGate`], if any, so only one background
+    /// search pauses at it.
+    #[cfg(test)]
+    pub(crate) fn take_search_gate(&self) -> Option<TestSearchGate> {
+        self.search_gate.borrow_mut().take()
     }
 
     /// Tells every view that stored data may have changed.
@@ -912,6 +1133,9 @@ pub struct Shell {
     /// Settings view entity, mounted while [`View::Settings`] is active and
     /// dropped when another view replaces it so drafts start fresh on reopen.
     pub(crate) settings: Option<Entity<Settings>>,
+    /// Message search view entity, mounted while [`View::Search`] is active
+    /// and dropped when another view replaces it so in-flight searches cancel.
+    search: Option<Entity<Search>>,
     /// Contact card export dialog, mounted while [`Ui::exported`] is `Some`.
     export_dialog: Option<Entity<ExportDialog>>,
     /// Resizable split state shared with `h_resizable`.
@@ -920,8 +1144,6 @@ pub struct Shell {
     was_resizing: bool,
     /// Open input layers tracked by paint priority for the focus net.
     layers: LayerStack,
-    /// Scroll handle for the search results list.
-    search_scroll: ScrollHandle,
     /// Active Omarchy theme, if one is present on disk.
     theme: Option<Theme>,
     /// Root keyboard focus handle.
@@ -984,6 +1206,8 @@ impl Shell {
         let settings = matches!(ui.read(cx).view, View::Settings(_)).then(|| {
             cx.new(|cx| Settings::new(ui.clone(), layers.clone(), focus_handle.clone(), window, cx))
         });
+        let search = matches!(ui.read(cx).view, View::Search(_))
+            .then(|| cx.new(|cx| Search::new(ui.clone(), cx)));
         let export_dialog =
             ui.read(cx).exported.clone().map(|uri| {
                 cx.new(|cx| ExportDialog::new(ui.clone(), layers.clone(), uri, window, cx))
@@ -1001,6 +1225,7 @@ impl Shell {
             this.sync_contacts(window, cx);
             this.sync_chat(window, cx);
             this.sync_settings(window, cx);
+            this.sync_search(cx);
             this.sync_export(window, cx);
             cx.notify();
         });
@@ -1132,11 +1357,11 @@ impl Shell {
             contacts,
             chat,
             settings,
+            search,
             export_dialog,
             resizable,
             was_resizing: false,
             layers,
-            search_scroll: ScrollHandle::new(),
             theme: initial_theme,
             focus_handle,
             last_title: String::new(),
@@ -1201,9 +1426,7 @@ impl Shell {
         let ui = ui.read(cx);
 
         match &ui.view {
-            View::Thread(thread) => {
-                Some(ChatTarget::of(&ui.store, ui.node.clone(), thread.clone()))
-            }
+            View::Thread(thread) => Some(ui.cached_chat_target(thread.clone())),
             _ => None,
         }
     }
@@ -1248,6 +1471,18 @@ impl Shell {
         }
     }
 
+    /// Keeps `self.search` mounted while [`View::Search`] is active and drops
+    /// it otherwise so any in-flight background search task is cancelled.
+    fn sync_search(&mut self, cx: &mut Context<Shell>) {
+        if matches!(self.ui.read(cx).view, View::Search(_)) {
+            if self.search.is_none() {
+                self.search = Some(cx.new(|cx| Search::new(self.ui.clone(), cx)));
+            }
+        } else {
+            self.search = None;
+        }
+    }
+
     /// Keeps `self.export_dialog` mounted while [`Ui::exported`] is `Some` and
     /// restores focus via the layer stack when it closes.
     fn sync_export(&mut self, window: &mut Window, cx: &mut Context<Shell>) {
@@ -1267,6 +1502,15 @@ impl Shell {
     #[cfg(test)]
     pub fn ui(&self) -> &Entity<Ui> {
         &self.ui
+    }
+
+    /// Returns the number of cached hits held by the mounted [`Search`] view,
+    /// or `None` when [`Search`] is not mounted.
+    #[cfg(test)]
+    pub(crate) fn search_hits_len(&self, cx: &gpui_kit::App) -> Option<usize> {
+        self.search
+            .as_ref()
+            .map(|search| search.read(cx).hits_len())
     }
 
     /// Returns the mounted chat composer's [`gpui_kit::component::input::TextareaState`]
@@ -1294,16 +1538,12 @@ impl Render for Shell {
         self.sync_contacts(window, cx);
         self.sync_chat(window, cx);
         self.sync_settings(window, cx);
+        self.sync_search(cx);
         self.sync_export(window, cx);
 
         let (view, node, opened_is_none, unread, sidebar_open, sidebar_width) = {
             let ui = self.ui.read(cx);
-            let unread = ui.node.as_deref().map_or(0, |node| {
-                ui.store.unread_total(node).unwrap_or_else(|e| {
-                    tracing::warn!("unread total: {e}");
-                    0
-                })
-            });
+            let unread = ui.cached_unread_total();
 
             (
                 ui.view.clone(),
@@ -1369,9 +1609,10 @@ impl Render for Shell {
                 .text_color(muted)
                 .child(views::text("Select a conversation"))
                 .into_any_element(),
-            View::Search(query) => {
-                views::search::render(&self.ui, query, &self.search_scroll, cx).into_any_element()
-            }
+            View::Search(_) => self.search.clone().map_or_else(
+                || div().flex_1().min_w_0().min_h_0().into_any_element(),
+                IntoElement::into_any_element,
+            ),
             View::Contacts => self.contacts.clone().map_or_else(
                 || div().flex_1().min_w_0().min_h_0().into_any_element(),
                 IntoElement::into_any_element,

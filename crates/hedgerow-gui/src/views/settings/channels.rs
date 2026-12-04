@@ -287,13 +287,7 @@ impl Render for Channels {
 
         let (channels, drawn, connected) = {
             let ui = self.ui.read(cx);
-            let channels = match &ui.node {
-                Some(node) => ui.store.channels(node).unwrap_or_else(|e| {
-                    tracing::warn!("list channels: {e}");
-                    Vec::new()
-                }),
-                None => Vec::new(),
-            };
+            let channels = ui.cached_channels();
             // The radio these rows are drawn for; Remove opens a dialog for it only.
             let drawn = connected_node(&ui.state);
             let connected = matches!(ui.state, ConnState::Connected(_));
@@ -428,15 +422,15 @@ impl Render for Channels {
                                 .child(div().w(px(70.)).flex_none().child(views::text("Kind")))
                                 .child(div().w(px(240.)).flex_none().child(views::text("Key"))),
                         )
-                        .children(channels.into_iter().map(|ch| {
+                        .children(channels.iter().map(|ch| {
                             let idx = ch.idx;
                             let slot = usize::from(idx);
                             let revealed = self.shown.contains(&idx);
                             let key = text::to_hex(&ch.secret);
                             let copy_key = key.clone();
-                            let kind = channel_kind(&ch);
+                            let kind = channel_kind(ch);
                             let name = ch.name.clone();
-                            let removed = ch;
+                            let removed = ch.clone();
                             let ui_copy = self.ui.clone();
                             let drawn = drawn.clone();
                             let toggle_label = if revealed { "Hide" } else { "Show" };

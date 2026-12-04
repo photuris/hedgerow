@@ -228,15 +228,9 @@ impl Sidebar {
             ConnState::Failed(reason) => (theme.danger, format!("Failed: {reason}"), None),
             ConnState::Disconnected => (theme.muted_foreground, "Disconnected".to_string(), None),
         };
-        let name = match &state {
-            ConnState::Connected(device) => Some(device.name.clone()),
-            _ => ui
-                .node
-                .as_deref()
-                .and_then(|node| ui.store.device(node).ok().flatten())
-                .map(|device| device.name),
-        }
-        .unwrap_or_else(|| "No radio".to_string());
+        let name = ui
+            .cached_device()
+            .map_or_else(|| "No radio".to_string(), |device| device.name);
         let battery = battery.unwrap_or_default();
         let tip = label.clone();
 
@@ -437,18 +431,13 @@ impl Sidebar {
                 View::Thread(thread) => Some(thread.clone()),
                 _ => None,
             };
-            let threads = match &ui.node {
-                Some(node) => ui.store.threads(node).unwrap_or_else(|e| {
-                    tracing::warn!("list threads: {e}");
-                    Vec::new()
-                }),
-                None => Vec::new(),
-            };
+            let threads = ui.cached_threads();
 
             (ui.node.is_some(), selected, ui.now, threads)
         };
         let (channels, direct): (Vec<_>, Vec<_>) = threads
-            .into_iter()
+            .iter()
+            .cloned()
             .partition(|t| matches!(t.thread, ThreadId::Channel(_)));
         let (archived, direct): (Vec<_>, Vec<_>) = direct.into_iter().partition(|t| t.archived);
         let archived_count = archived.len();

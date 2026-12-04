@@ -216,16 +216,7 @@ fn problem_text(error: Error) -> String {
 /// The device report to show: the live one when connected, else the last
 /// stored one for the node.
 pub(super) fn current_device(ui: &Ui) -> Option<DeviceInfo> {
-    if let ConnState::Connected(device) = &ui.state {
-        return Some(device.clone());
-    }
-
-    let node = ui.node.as_deref()?;
-
-    ui.store.device(node).unwrap_or_else(|e| {
-        tracing::warn!("read device: {e}");
-        None
-    })
+    ui.cached_device()
 }
 
 /// Builds the bandwidth list containing [`BANDWIDTHS`] plus `current` if it is

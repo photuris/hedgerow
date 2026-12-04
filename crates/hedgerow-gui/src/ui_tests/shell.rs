@@ -17,7 +17,7 @@ use hedgerow_core::session::{Command, ConnState};
 
 use super::{
     Fixture, button, device, has_text, in_app, main_text, other_node, page, raw_click, settle,
-    setup, value_of, wait_session,
+    setup, texts_in, value_of, wait_session,
 };
 use crate::app::{self, SettingsTab, View};
 use crate::format;
@@ -1440,4 +1440,370 @@ fn the_config_waits_until_the_drag_ends(cx: &mut TestAppContext) {
     assert_eq!(cx.update(|cx| f.ui.read(cx).config.ui.sidebar_width), 260);
     raw_up(cx, &f, 320., y);
     assert_eq!(cx.update(|cx| f.ui.read(cx).config.ui.sidebar_width), 320);
+}
+
+#[gpui_kit::test]
+fn store_cache_skips_requery_on_unrelated_ui_updates_and_invalidates_on_bump(
+    cx: &mut TestAppContext,
+) {
+    let f = setup("contacts", cx);
+    let node = device(cx, &f).node_id;
+    let before = cx.update(|cx| f.ui.read(cx).cache_refreshes());
+
+    assert!(before >= 1, "initial render must populate StoreCache");
+
+    let contacts_first = cx.update(|cx| f.ui.read(cx).cached_contacts());
+
+    in_app(cx, &f, |ui, cx| ui.show_toast("cache check".into(), cx));
+    settle(cx, f.window);
+    in_app(cx, &f, |ui, cx| {
+        ui.now += 60;
+        cx.notify();
+    });
+    settle(cx, f.window);
+    in_app(cx, &f, |ui, cx| ui.drag_to(320, cx));
+    settle(cx, f.window);
+
+    let contacts_second = cx.update(|cx| f.ui.read(cx).cached_contacts());
+
+    assert!(
+        std::sync::Arc::ptr_eq(&contacts_first, &contacts_second),
+        "cached_contacts must reuse the same snapshot while revision is unchanged"
+    );
+    assert_eq!(
+        cx.update(|cx| f.ui.read(cx).cache_refreshes()),
+        before,
+        "unrelated UI updates must not re-query SQLite"
+    );
+
+    in_app(cx, &f, |ui, cx| {
+        ui.store
+            .insert_message(&node, &incoming("fresh cached sidebar preview"))
+            .unwrap();
+        ui.bump(cx);
+    });
+    settle(cx, f.window);
+
+    let contacts_after_bump = cx.update(|cx| f.ui.read(cx).cached_contacts());
+
+    assert!(
+        !std::sync::Arc::ptr_eq(&contacts_first, &contacts_after_bump),
+        "bump() must invalidate cached_contacts too"
+    );
+    assert_eq!(
+        cx.update(|cx| f.ui.read(cx).cache_refreshes()),
+        before + 1,
+        "bump() must trigger exactly one StoreCache refresh"
+    );
+    assert!(
+        texts_in(cx, f.window, "sidebar")
+            .iter()
+            .any(|t| t.contains("fresh cached sidebar preview")),
+        "sidebar must show the newly inserted message after bump"
+    );
+}
+
+#[gpui_kit::test]
+fn search_drops_stale_background_result_after_query_change_revision_or_close(
+    cx: &mut TestAppContext,
+) {
+    let f = setup("contacts", cx);
+    let node = device(cx, &f).node_id;
+    let pump_frame = |cx: &mut TestAppContext| {
+        cx.run_until_parked();
+        cx.update_window(f.window, |_, window, cx| {
+            window.simulate_next_frame(cx);
+            window.render_frame(cx);
+        })
+        .expect("render frame");
+    };
+    let hit_texts = |cx: &mut TestAppContext| -> Vec<String> {
+        results(cx, &f)
+            .iter()
+            .map(|hit| hit_text(cx, &f, hit))
+            .collect()
+    };
+
+    // Sub-case A: out-of-order query change ("antenna" frozen -> "lunch" settles -> "antenna" released).
+    {
+        let gate = cx.update(|cx| f.ui.read(cx).arm_search_gate());
+
+        in_app(cx, &f, |ui, cx| ui.set_search("antenna".into(), cx));
+        pump_frame(cx);
+        gate.wait_captured();
+
+        in_app(cx, &f, |ui, cx| ui.set_search("lunch".into(), cx));
+        settle(cx, f.window);
+
+        let texts = hit_texts(cx);
+
+        assert_eq!(texts.len(), 1, "{texts:?}");
+        assert!(texts[0].contains("Lunch tomorrow?"), "{texts:?}");
+        assert!(!texts.iter().any(|t| t.contains("antenna")), "{texts:?}");
+
+        gate.release();
+        settle(cx, f.window);
+
+        let texts = hit_texts(cx);
+
+        assert_eq!(
+            texts.len(),
+            1,
+            "stale antenna snapshot must not overwrite lunch results: {texts:?}"
+        );
+        assert!(texts[0].contains("Lunch tomorrow?"), "{texts:?}");
+        assert!(!texts.iter().any(|t| t.contains("antenna")), "{texts:?}");
+    }
+
+    // Sub-case B: close Search while in flight (both pre-unmount completion re-check and normal unmount).
+    {
+        in_app(cx, &f, |ui, cx| ui.set_search(String::new(), cx));
+        settle(cx, f.window);
+
+        let gate = cx.update(|cx| f.ui.read(cx).arm_search_gate());
+
+        in_app(cx, &f, |ui, cx| ui.set_search("antenna".into(), cx));
+        pump_frame(cx);
+        gate.wait_captured();
+
+        // Simulate view changing to Contacts before Shell unmounts Search.
+        in_app(cx, &f, |ui, _| {
+            ui.view = View::Contacts;
+        });
+        gate.release();
+
+        for _ in 0..8 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            cx.run_until_parked();
+        }
+
+        assert_eq!(
+            cx.update(|cx| f.shell.read(cx).search_hits_len(cx)),
+            Some(0),
+            "background result must be dropped when view is no longer View::Search"
+        );
+
+        in_app(cx, &f, |_, cx| cx.notify());
+        settle(cx, f.window);
+        assert_eq!(cx.update(|cx| f.ui.read(cx).view.clone()), View::Contacts);
+        assert!(results(cx, &f).is_empty());
+
+        // Normal notified close while in flight.
+        in_app(cx, &f, |ui, cx| ui.set_search(String::new(), cx));
+        settle(cx, f.window);
+
+        let gate = cx.update(|cx| f.ui.read(cx).arm_search_gate());
+
+        in_app(cx, &f, |ui, cx| ui.set_search("antenna".into(), cx));
+        pump_frame(cx);
+        gate.wait_captured();
+
+        in_app(cx, &f, |ui, cx| {
+            ui.view = View::Contacts;
+            cx.notify();
+        });
+        gate.release();
+        settle(cx, f.window);
+
+        assert_eq!(cx.update(|cx| f.ui.read(cx).view.clone()), View::Contacts);
+        assert!(results(cx, &f).is_empty());
+    }
+
+    // Sub-case C: revision bump while in flight (both pre-observer completion re-check and newer snapshot).
+    {
+        in_app(cx, &f, |ui, cx| ui.set_search(String::new(), cx));
+        settle(cx, f.window);
+
+        let gate = cx.update(|cx| f.ui.read(cx).arm_search_gate());
+
+        in_app(cx, &f, |ui, cx| ui.set_search("antenna".into(), cx));
+        pump_frame(cx);
+        gate.wait_captured();
+
+        // Advance revision before Search's observer runs so the completion
+        // re-check itself must drop the stale snapshot.
+        in_app(cx, &f, |ui, _| {
+            ui.revision += 1;
+        });
+        gate.release();
+
+        for _ in 0..8 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            cx.run_until_parked();
+        }
+
+        pump_frame(cx);
+        assert!(
+            results(cx, &f).is_empty(),
+            "stale background snapshot with old revision must be dropped at completion"
+        );
+
+        in_app(cx, &f, |ui, cx| ui.set_search(String::new(), cx));
+        settle(cx, f.window);
+
+        let gate = cx.update(|cx| f.ui.read(cx).arm_search_gate());
+
+        in_app(cx, &f, |ui, cx| ui.set_search("antenna".into(), cx));
+        pump_frame(cx);
+        gate.wait_captured();
+
+        in_app(cx, &f, |ui, cx| {
+            ui.store
+                .insert_message(&node, &incoming("antenna fresh"))
+                .unwrap();
+            ui.bump(cx);
+        });
+        settle(cx, f.window);
+
+        let texts = hit_texts(cx);
+
+        assert_eq!(texts.len(), 2, "{texts:?}");
+        assert!(
+            texts.iter().any(|t| t.contains("antenna fresh")),
+            "{texts:?}"
+        );
+
+        gate.release();
+        settle(cx, f.window);
+
+        let texts = hit_texts(cx);
+
+        assert_eq!(
+            texts.len(),
+            2,
+            "older antenna snapshot must not overwrite newer snapshot with antenna fresh: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t.contains("antenna fresh")),
+            "{texts:?}"
+        );
+    }
+}
+
+#[gpui_kit::test]
+fn search_clears_retained_hits_on_node_switch_and_channel_replacement(cx: &mut TestAppContext) {
+    let f = setup("contacts", cx);
+    let node_a = device(cx, &f).node_id;
+    let node_b = other_node();
+    let pump_frame = |cx: &mut TestAppContext| {
+        cx.run_until_parked();
+        cx.update_window(f.window, |_, window, cx| {
+            window.simulate_next_frame(cx);
+            window.render_frame(cx);
+        })
+        .expect("render frame");
+    };
+
+    // Load "antenna" hits on node A.
+    search_for(cx, &f, "antenna");
+    let shown = results(cx, &f);
+
+    assert_eq!(shown.len(), 1);
+    assert!(hit_text(cx, &f, &shown[0]).contains("antenna"));
+
+    // Switch to node B with replacement search paused: retained node A hits
+    // must be cleared immediately while node B is loading.
+    {
+        let gate = cx.update(|cx| f.ui.read(cx).arm_search_gate());
+
+        in_app(cx, &f, |ui, cx| {
+            ui.node = Some(node_b.clone());
+            cx.notify();
+        });
+        pump_frame(cx);
+        gate.wait_captured();
+        pump_frame(cx);
+
+        assert!(
+            results(cx, &f).is_empty(),
+            "retained node A hits must be cleared immediately on node switch"
+        );
+        assert!(!main_text(cx, f.window).contains("antenna"));
+        assert!(main_text(cx, f.window).contains("Searching…"));
+
+        gate.release();
+        settle(cx, f.window);
+        assert!(results(cx, &f).is_empty());
+        assert!(main_text(cx, f.window).contains("No messages match"));
+    }
+
+    // Switch back to node A and load a channel-0 hit.
+    in_app(cx, &f, |ui, cx| {
+        ui.node = Some(node_a.clone());
+        cx.notify();
+    });
+    settle(cx, f.window);
+
+    let chan_hit_id = in_app(cx, &f, |ui, cx| {
+        let id = ui
+            .store
+            .insert_message(&node_a, &incoming("beacon test"))
+            .unwrap()
+            .unwrap();
+
+        ui.bump(cx);
+
+        id
+    });
+
+    settle(cx, f.window);
+    search_for(cx, &f, "beacon");
+    let shown = results(cx, &f);
+
+    assert_eq!(shown.len(), 1);
+    assert!(hit_text(cx, &f, &shown[0]).contains("beacon test"));
+
+    // Silently replace slot 0's secret in the store before StoreChanged/bump
+    // arrives: clicking the already-captured hit must be refused by
+    // open_message because hit.target.secret came atomically from search_snapshot.
+    cx.update(|cx| {
+        let store = &f.ui.read(cx).store;
+        let mut channels = store.channels(&node_a).unwrap();
+
+        channels[0].secret = [0xCC; 16];
+        store.replace_channels(&node_a, &channels).unwrap();
+    });
+
+    let row_id = ("search-hit-row", u64::try_from(chan_hit_id).unwrap());
+
+    assert!(
+        cx.update_window(f.window, |_, window, _| window.try_find(row_id).is_some())
+            .unwrap(),
+        "captured search hit must remain painted before bump"
+    );
+    raw_click(cx, f.window, row_id);
+    settle(cx, f.window);
+
+    assert!(matches!(
+        cx.update(|cx| f.ui.read(cx).view.clone()),
+        View::Search(_)
+    ));
+    assert_eq!(
+        cx.update(|cx| f.ui.read(cx).toast.clone()).as_deref(),
+        Some("The radio changed; action cancelled")
+    );
+
+    // Now bump() arrives for the same-slot channel replacement while the
+    // replacement search is paused: retained hits from the old channel secret
+    // must be cleared immediately.
+    {
+        let gate = cx.update(|cx| f.ui.read(cx).arm_search_gate());
+
+        in_app(cx, &f, |ui, cx| ui.bump(cx));
+        pump_frame(cx);
+        gate.wait_captured();
+        pump_frame(cx);
+
+        assert!(
+            results(cx, &f).is_empty(),
+            "retained hits must be cleared immediately on same-slot channel replacement"
+        );
+        assert!(!main_text(cx, f.window).contains("beacon"));
+        assert!(main_text(cx, f.window).contains("Searching…"));
+
+        gate.release();
+        settle(cx, f.window);
+        assert!(results(cx, &f).is_empty());
+        assert!(main_text(cx, f.window).contains("No messages match"));
+    }
 }

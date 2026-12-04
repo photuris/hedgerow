@@ -1,32 +1,70 @@
 //! The message search results shown in the main region.
 
 use gpui_kit::{
-    App, Entity, FontWeight, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
-    ScrollHandle, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _,
+    Context, Entity, FontWeight, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
+    Render, ScrollHandle, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
+    TestSupportExt as _, Window,
     component::{ActiveTheme as _, scroll::ScrollableElement as _},
     div,
     prelude::FluentBuilder as _,
     px,
 };
-use hedgerow_core::model::{Message, ThreadId, ThreadSummary};
+use hedgerow_core::model::{Channel, Message, SearchSnapshot};
 
-use crate::app::{ChatTarget, Ui};
+use crate::app::{ChatTarget, Ui, View};
 use crate::format;
 use crate::views;
 
 /// How many results the list shows at most.
 const RESULT_LIMIT: u32 = 200;
 
-/// The title to show for `thread`: its row in `summaries`, else a name made
-/// from the thread itself (a slot with no stored channel has no row).
-fn thread_title(summaries: &[ThreadSummary], thread: &ThreadId) -> String {
-    summaries.iter().find(|s| s.thread == *thread).map_or_else(
-        || match thread {
-            ThreadId::Channel(idx) => format!("Channel {idx}"),
-            ThreadId::Contact(prefix) => prefix.clone(),
-        },
-        |s| s.title.clone(),
-    )
+/// Cache and delivery key for a search request: `(node, revision, trimmed_query)`.
+type SearchKey = (Option<String>, u64, String);
+
+/// Lifecycle state of [`Search`].
+#[derive(Debug, PartialEq, Eq)]
+enum SearchState {
+    /// Freshly constructed before its first [`Search::sync`].
+    Idle,
+    /// A background search is in flight for `key` under generation `seq`.
+    Loading { seq: u64, key: SearchKey },
+    /// Results (or an empty state) have been settled for `key`.
+    Loaded { key: SearchKey },
+}
+
+impl SearchState {
+    /// Returns the key this state corresponds to, if not [`SearchState::Idle`].
+    fn key(&self) -> Option<&SearchKey> {
+        match self {
+            SearchState::Idle => None,
+            SearchState::Loading { key, .. } | SearchState::Loaded { key } => Some(key),
+        }
+    }
+}
+
+/// One cached search hit whose thread title and [`ChatTarget`] were captured
+/// atomically from the same SQLite WAL snapshot as `message`.
+struct CachedHit {
+    /// The matched message.
+    message: Message,
+    /// Display title of the conversation in that snapshot.
+    title: String,
+    /// Exact `(node, thread, channel_secret)` identity captured in that snapshot.
+    target: ChatTarget,
+}
+
+/// Fingerprint of a node's channel slot identities (`idx` and 16-byte secret).
+fn channels_signature(channels: &[Channel]) -> Vec<(u8, [u8; 16])> {
+    channels.iter().map(|c| (c.idx, c.secret)).collect()
+}
+
+/// Extracts `(node, revision, trimmed_query)` when [`Ui::view`] is
+/// [`View::Search`], or `None` otherwise.
+fn current_search_key(ui: &Ui) -> Option<SearchKey> {
+    match &ui.view {
+        View::Search(query) => Some((ui.node.clone(), ui.revision, query.trim().to_string())),
+        _ => None,
+    }
 }
 
 /// The header's detail line: how many messages match `query`, and that only the
@@ -39,126 +77,299 @@ fn result_count(count: usize, query: &str) -> String {
     }
 }
 
-/// Renders the newest messages of the connected node that contain `query`,
-/// newest first. `query` is the text as typed.
-pub fn render(
-    ui_entity: &Entity<Ui>,
-    query: &str,
-    scroll: &ScrollHandle,
-    cx: &App,
-) -> impl IntoElement {
-    let query = query.trim().to_string();
-    let (node, now, hits, summaries, channels) = {
-        let ui = ui_entity.read(cx);
-        let node = ui.node.clone();
-        let (hits, summaries, channels) = match &node {
-            Some(node) => (
-                ui.store
-                    .search(node, &query, RESULT_LIMIT)
-                    .unwrap_or_else(|e| {
-                        tracing::warn!("search messages: {e}");
-                        Vec::new()
-                    }),
-                ui.store.threads(node).unwrap_or_default(),
-                ui.store.channels(node).unwrap_or_default(),
-            ),
-            None => (Vec::new(), Vec::new(), Vec::new()),
+/// Stateful search results view mounted while [`View::Search`] is active.
+/// Executes [`hedgerow_core::store::Store::search_snapshot`] on the tokio
+/// blocking pool and renders cached hits without touching SQLite on render.
+pub struct Search {
+    /// Shared application state.
+    ui: Entity<Ui>,
+    /// Scroll handle for the results list.
+    scroll: ScrollHandle,
+    /// Current loading / loaded state keyed by `(node, revision, trimmed_query)`.
+    state: SearchState,
+    /// Monotonic generation counter incremented whenever a search is started
+    /// or cancelled.
+    seq: u64,
+    /// Cached hits from the last completed snapshot, retained across same-node
+    /// same-channel query/revision updates to avoid flicker.
+    hits: Vec<CachedHit>,
+    /// Channel slot fingerprint of the retained `hits` batch.
+    channels_sig: Vec<(u8, [u8; 16])>,
+    /// Node id of the retained `hits` batch.
+    loaded_node: Option<String>,
+    /// Trimmed query string of the retained `hits` batch.
+    loaded_query: String,
+    /// Whether `hits` holds a settled batch for the current `(node, channels_sig)`.
+    has_loaded_once: bool,
+    /// Active foreground task awaiting the blocking search worker.
+    search_task: Option<Task<()>>,
+    /// Subscription observing [`Ui`] for search, node, revision, and clock updates.
+    _subscription: Subscription,
+}
+
+impl Search {
+    /// Creates the search view entity, subscribes to [`Ui`], and immediately
+    /// reconciles the initial [`View::Search`] query.
+    pub fn new(ui: Entity<Ui>, cx: &mut Context<Self>) -> Search {
+        let subscription = cx.observe(&ui, |this, _, cx| {
+            this.sync(cx);
+            cx.notify();
+        });
+        let mut search = Search {
+            ui,
+            scroll: ScrollHandle::new(),
+            state: SearchState::Idle,
+            seq: 0,
+            hits: Vec::new(),
+            channels_sig: Vec::new(),
+            loaded_node: None,
+            loaded_query: String::new(),
+            has_loaded_once: false,
+            search_task: None,
+            _subscription: subscription,
         };
 
-        (node, ui.now, hits, summaries, channels)
-    };
-    let detail = result_count(hits.len(), &query);
-    let theme = cx.theme();
-    let colors = HitColors {
-        border: theme.border,
-        muted: theme.muted_foreground,
-        hover_bg: theme.list_hover,
-        mark_bg: theme.primary.opacity(0.35),
-    };
-    let empty = hits.is_empty();
+        search.sync(cx);
 
-    div()
-        .id("search-results")
-        .test_support()
-        .flex_1()
-        .min_w_0()
-        .min_h_0()
-        .flex()
-        .flex_col()
-        .child(
-            div()
-                .id("pane-head")
-                .test_support()
-                .flex_none()
-                .h(views::BAR_H)
-                .px(views::GUTTER)
-                .flex()
-                .items_center()
-                .gap(px(12.))
-                .border_b_1()
-                .border_color(colors.border)
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .child(
-                            div()
-                                .text_size(views::TEXT_TITLE)
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .truncate()
-                                .child(views::text("Search")),
-                        )
-                        .child(
-                            div()
-                                .text_size(views::TEXT_CAPTION)
-                                .text_color(colors.muted)
-                                .truncate()
-                                .child(views::text(detail)),
-                        ),
-                ),
-        )
-        .child(
-            div()
-                .id("search-scroll")
-                .test_support()
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .track_scroll(scroll)
-                .vertical_scrollbar(scroll)
-                .px(views::GUTTER)
-                .py(px(8.))
-                .flex()
-                .flex_col()
-                .when(empty, |d| {
-                    d.child(
-                        div()
-                            .id("search-empty")
-                            .test_support()
-                            .m_auto()
-                            .p(px(24.))
-                            .text_color(colors.muted)
-                            .child(views::text("No messages match")),
-                    )
+        search
+    }
+
+    /// Number of cached hits currently held by this view.
+    #[cfg(test)]
+    pub(crate) fn hits_len(&self) -> usize {
+        self.hits.len()
+    }
+
+    /// Reconciles the active or completed search with the current [`Ui`] state.
+    fn sync(&mut self, cx: &mut Context<Self>) {
+        let Some(new_key) = current_search_key(self.ui.read(cx)) else {
+            self.seq += 1;
+            self.search_task = None;
+
+            return;
+        };
+
+        if self.state.key() == Some(&new_key) {
+            return;
+        }
+
+        let new_channels_sig = channels_signature(&self.ui.read(cx).cached_channels());
+        let node_or_channels_changed =
+            self.loaded_node != new_key.0 || self.channels_sig != new_channels_sig;
+
+        if node_or_channels_changed {
+            self.hits.clear();
+            self.has_loaded_once = false;
+            self.loaded_node = new_key.0.clone();
+            self.channels_sig = new_channels_sig;
+        }
+
+        let (Some(node), false) = (new_key.0.clone(), new_key.2.is_empty()) else {
+            self.seq += 1;
+            self.search_task = None;
+            self.hits.clear();
+            self.loaded_node = new_key.0.clone();
+            self.loaded_query = new_key.2.clone();
+            self.has_loaded_once = true;
+            self.state = SearchState::Loaded { key: new_key };
+
+            return;
+        };
+
+        let (store, runtime) = {
+            let ui = self.ui.read(cx);
+
+            (ui.store.clone(), ui.runtime.clone())
+        };
+        #[cfg(test)]
+        let gate = self.ui.read(cx).take_search_gate();
+
+        self.seq += 1;
+        let seq = self.seq;
+        let expected_key = new_key.clone();
+        let query = new_key.2.clone();
+
+        self.state = SearchState::Loading { seq, key: new_key };
+
+        self.search_task = Some(cx.spawn(async move |this, cx| {
+            let result = runtime
+                .spawn_blocking(move || {
+                    let result = store.search_snapshot(&node, &query, RESULT_LIMIT);
+
+                    #[cfg(test)]
+                    if let Some(gate) = gate {
+                        let _ = gate.captured_tx.send(());
+                        let _ = gate.release_rx.recv();
+                    }
+
+                    result
                 })
-                .children(hits.into_iter().map(|message| {
-                    let title = thread_title(&summaries, &message.thread);
-                    let target =
-                        ChatTarget::in_channels(&channels, node.clone(), message.thread.clone());
+                .await;
 
-                    render_hit(
-                        ui_entity.clone(),
-                        message,
-                        title,
-                        target,
-                        &query,
-                        now,
-                        colors,
-                    )
-                })),
-        )
+            let _ = this.update(cx, |this, cx| {
+                this.finish_search(seq, &expected_key, result, cx);
+            });
+        }));
+    }
+
+    /// Delivers a completed background search result if its generation `seq`,
+    /// view kind, and `(node, revision, trimmed_query)` key are still current.
+    fn finish_search(
+        &mut self,
+        seq: u64,
+        expected_key: &SearchKey,
+        result: Result<hedgerow_core::Result<SearchSnapshot>, tokio::task::JoinError>,
+        cx: &mut Context<Self>,
+    ) {
+        let is_current = {
+            let ui = self.ui.read(cx);
+
+            self.seq == seq
+                && matches!(ui.view, View::Search(_))
+                && current_search_key(ui).as_ref() == Some(expected_key)
+        };
+
+        if !is_current {
+            return;
+        }
+
+        let (node, _, query) = expected_key;
+
+        match result {
+            Ok(Ok(snapshot)) => {
+                self.hits = snapshot
+                    .hits
+                    .into_iter()
+                    .map(|hit| CachedHit {
+                        title: hit.title,
+                        target: ChatTarget {
+                            thread: hit.message.thread.clone(),
+                            node: node.clone(),
+                            secret: hit.channel_secret,
+                        },
+                        message: hit.message,
+                    })
+                    .collect();
+                self.channels_sig = channels_signature(&snapshot.channels);
+                self.loaded_node = node.clone();
+                self.loaded_query = query.clone();
+            }
+            Ok(Err(e)) => {
+                tracing::warn!("search messages: {e}");
+                self.hits.clear();
+                self.loaded_node = node.clone();
+                self.loaded_query = query.clone();
+            }
+            Err(join_err) => {
+                if join_err.is_cancelled() {
+                    return;
+                }
+
+                tracing::warn!("search messages task failed: {join_err}");
+                self.hits.clear();
+                self.loaded_node = node.clone();
+                self.loaded_query = query.clone();
+            }
+        }
+
+        self.has_loaded_once = true;
+        self.state = SearchState::Loaded {
+            key: expected_key.clone(),
+        };
+        self.search_task = None;
+        cx.notify();
+    }
+}
+
+impl Render for Search {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let now = self.ui.read(cx).now;
+        let searching = matches!(self.state, SearchState::Loading { .. });
+        let detail = if searching && !self.has_loaded_once {
+            "Searching…".to_string()
+        } else {
+            result_count(self.hits.len(), &self.loaded_query)
+        };
+        let empty = !searching && self.hits.is_empty();
+        let theme = cx.theme();
+        let colors = HitColors {
+            border: theme.border,
+            muted: theme.muted_foreground,
+            hover_bg: theme.list_hover,
+            mark_bg: theme.primary.opacity(0.35),
+        };
+
+        div()
+            .id("search-results")
+            .test_support()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .id("pane-head")
+                    .test_support()
+                    .flex_none()
+                    .h(views::BAR_H)
+                    .px(views::GUTTER)
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .border_b_1()
+                    .border_color(colors.border)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_size(views::TEXT_TITLE)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .truncate()
+                                    .child(views::text("Search")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(views::TEXT_CAPTION)
+                                    .text_color(colors.muted)
+                                    .truncate()
+                                    .child(views::text(detail)),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .id("search-scroll")
+                    .test_support()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
+                    .vertical_scrollbar(&self.scroll)
+                    .px(views::GUTTER)
+                    .py(px(8.))
+                    .flex()
+                    .flex_col()
+                    .when(empty, |d| {
+                        d.child(
+                            div()
+                                .id("search-empty")
+                                .test_support()
+                                .m_auto()
+                                .p(px(24.))
+                                .text_color(colors.muted)
+                                .child(views::text("No messages match")),
+                        )
+                    })
+                    .children(self.hits.iter().map(|hit| {
+                        render_hit(self.ui.clone(), hit, &self.loaded_query, now, colors)
+                    })),
+            )
+    }
 }
 
 /// Pre-resolved theme colours for a search result row.
@@ -176,19 +387,18 @@ struct HitColors {
 
 /// One result row: thread title, sender, time, and text with matches marked.
 /// Clicking it opens the thread at that message, unless the node or channel it
-/// was drawn for (`target`) has changed.
+/// was drawn for (`hit.target`) has changed.
 fn render_hit(
     ui: Entity<Ui>,
-    message: Message,
-    title: String,
-    target: ChatTarget,
+    hit: &CachedHit,
     query: &str,
     now: i64,
     colors: HitColors,
 ) -> impl IntoElement {
-    let time = format::relative_time(now, format::display_ts(&message));
-    let id = message.id;
+    let time = format::relative_time(now, format::display_ts(&hit.message));
+    let id = hit.message.id;
     let row_key = u64::try_from(id).unwrap_or(0);
+    let target = hit.target.clone();
 
     div().id(("search-hit-row", row_key)).test_support().child(
         div()
@@ -214,9 +424,9 @@ fn render_hit(
                     .child(
                         div()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(views::text(title)),
+                            .child(views::text(hit.title.clone())),
                     )
-                    .when_some(message.sender.as_deref(), |d, sender| {
+                    .when_some(hit.message.sender.as_deref(), |d, sender| {
                         d.child(
                             div()
                                 .id("result-sender")
@@ -238,7 +448,7 @@ fn render_hit(
             .child(
                 div()
                     .id("result-text")
-                    .child(marked(&message.text, query, colors.mark_bg)),
+                    .child(marked(&hit.message.text, query, colors.mark_bg)),
             ),
     )
 }
@@ -275,40 +485,6 @@ fn marked(text: &str, query: &str, mark_bg: Hsla) -> impl IntoElement {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hedgerow_core::model::NotifyMode;
-
-    fn summary(thread: ThreadId, title: &str) -> ThreadSummary {
-        ThreadSummary {
-            thread,
-            title: title.into(),
-            last_sender: None,
-            last_text: None,
-            last_at: None,
-            unread: 0,
-            notify: NotifyMode::Default,
-            archived: false,
-        }
-    }
-
-    mod thread_title {
-        use super::*;
-
-        #[test]
-        fn should_use_the_summary_title_when_the_thread_is_listed() {
-            let listed = [summary(ThreadId::Channel(1), "#test")];
-
-            assert_eq!(thread_title(&listed, &ThreadId::Channel(1)), "#test");
-        }
-
-        #[test]
-        fn should_name_an_unlisted_slot_and_an_unlisted_contact() {
-            assert_eq!(thread_title(&[], &ThreadId::Channel(4)), "Channel 4");
-            assert_eq!(
-                thread_title(&[], &ThreadId::Contact("a1a1a1".into())),
-                "a1a1a1"
-            );
-        }
-    }
 
     mod result_count {
         use super::*;
