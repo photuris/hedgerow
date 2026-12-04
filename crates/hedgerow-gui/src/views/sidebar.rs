@@ -8,7 +8,7 @@ use gpui_kit::{
     Window,
     assets::IconName as AssetIconName,
     component::{
-        ActiveTheme as _, IconName, Sizable as _,
+        ActiveTheme as _, Disableable as _, IconName, Sizable as _,
         button::{Button, ButtonVariants as _},
         input::{Input, InputState},
         scroll::ScrollableElement as _,
@@ -19,10 +19,10 @@ use gpui_kit::{
     px,
 };
 use hedgerow_core::model::{NotifyMode, ThreadId, ThreadSummary};
-use hedgerow_core::session::ConnState;
+use hedgerow_core::session::{Command, ConnState};
 
 use crate::app::{Close, SettingsTab, Ui, View};
-use crate::format;
+use crate::format::{self, BatteryLevel};
 use crate::views::{
     self,
     input::{Ownership, ValueSync},
@@ -162,6 +162,8 @@ impl Sidebar {
         let hide_title = format!("Hide sidebar ({})", format::chord("B"));
         let search_tip = format!("Search messages ({})", format::chord("F"));
         let ui_toggle = self.ui.clone();
+        let ui_clear = self.ui.clone();
+        let has_search = !self.last_search.is_empty();
 
         div()
             .id("side-head")
@@ -209,6 +211,19 @@ impl Sidebar {
                             .w_full(),
                     ),
             )
+            .when(has_search, |d| {
+                d.child(
+                    Button::new("search-clear")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::Close)
+                        .accessibility_label("Clear search")
+                        .tooltip("Clear search (Esc)")
+                        .on_click(move |_, _, cx| {
+                            ui_clear.update(cx, |ui, cx| ui.set_search(String::new(), cx));
+                        }),
+                )
+            })
     }
 
     /// Renders the connection chip: coloured dot, device name, state, battery.
@@ -216,23 +231,40 @@ impl Sidebar {
         let ui = self.ui.read(cx);
         let state = ui.state.clone();
         let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let hover_bg = theme.list_hover;
         let (dot_color, label, battery) = match &state {
             ConnState::Connected(device) => {
-                let battery = device
-                    .battery_mv
-                    .map(|mv| format!(" · {}%", format::battery_percent(mv)));
+                let battery = device.battery_mv.map(|mv| {
+                    let pct = format::battery_percent(mv);
+                    let color = match format::battery_level(mv) {
+                        BatteryLevel::Critical => theme.danger,
+                        BatteryLevel::Low => theme.warning,
+                        BatteryLevel::Normal => muted,
+                    };
+
+                    (format!(" · {pct}%"), color)
+                });
 
                 (theme.success, "Connected".to_string(), battery)
             }
             ConnState::Connecting => (theme.warning, "Connecting…".to_string(), None),
             ConnState::Failed(reason) => (theme.danger, format!("Failed: {reason}"), None),
-            ConnState::Disconnected => (theme.muted_foreground, "Disconnected".to_string(), None),
+            ConnState::Disconnected => (muted, "Disconnected".to_string(), None),
         };
+        let target_tab = match &state {
+            ConnState::Connected(_) => SettingsTab::Device,
+            ConnState::Connecting | ConnState::Disconnected | ConnState::Failed(_) => {
+                SettingsTab::Connection
+            }
+        };
+        let show_reconnect = matches!(state, ConnState::Disconnected | ConnState::Failed(_));
         let name = ui
             .cached_device()
             .map_or_else(|| "No radio".to_string(), |device| device.name);
-        let battery = battery.unwrap_or_default();
         let tip = label.clone();
+        let ui_chip = self.ui.clone();
+        let session_reconnect = ui.session.clone();
 
         div()
             .id("conn-chip")
@@ -244,6 +276,11 @@ impl Sidebar {
             .p(px(12.))
             .border_b_1()
             .border_color(theme.border)
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover_bg))
+            .on_click(move |_, _, cx| {
+                ui_chip.update(cx, |ui, cx| ui.open_settings(target_tab, cx));
+            })
             .aria_description(label.clone())
             .tooltip(move |window, cx| {
                 let tip = tip.clone();
@@ -269,12 +306,37 @@ impl Sidebar {
                         div()
                             .id("conn-state")
                             .test_support()
+                            .flex()
+                            .items_center()
+                            .min_w_0()
                             .text_size(views::TEXT_CAPTION)
-                            .text_color(theme.muted_foreground)
-                            .truncate()
-                            .child(views::text(format!("{label}{battery}"))),
+                            .text_color(muted)
+                            .child(div().min_w_0().truncate().child(views::text(label)))
+                            .when_some(battery, |d, (suffix, color)| {
+                                d.child(
+                                    div()
+                                        .flex_none()
+                                        .text_color(color)
+                                        .child(views::text(suffix)),
+                                )
+                            }),
                     ),
             )
+            .when(show_reconnect, |d| {
+                d.child(
+                    div().flex_none().child(views::labelled(
+                        Button::new("conn-reconnect")
+                            .secondary()
+                            .xsmall()
+                            .label("Reconnect")
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                session_reconnect.send(Command::Connect);
+                            }),
+                        "Reconnect",
+                    )),
+                )
+            })
     }
 
     /// Renders one conversation row in the sidebar.
@@ -289,7 +351,7 @@ impl Sidebar {
             .last_at
             .map(|at| format::relative_time(now, at))
             .unwrap_or_default();
-        let preview = summary.last_text.clone().unwrap_or_default();
+        let preview = row_preview(&summary);
         let key = format!("{}:{}", summary.thread.kind(), summary.thread.key());
         let select_thread = summary.thread.clone();
         let menu_thread = summary.thread.clone();
@@ -425,15 +487,16 @@ impl Sidebar {
     /// Renders the scrollable Channels, Direct messages, and Archived groups,
     /// or the not-connected prompt before any node is known.
     fn render_threads(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let (has_node, selected, now, threads) = {
+        let (has_node, selected, now, threads, has_unread) = {
             let ui = self.ui.read(cx);
             let selected = match &ui.view {
                 View::Thread(thread) => Some(thread.clone()),
                 _ => None,
             };
             let threads = ui.cached_threads();
+            let has_unread = ui.cached_unread_total() > 0;
 
-            (ui.node.is_some(), selected, ui.now, threads)
+            (ui.node.is_some(), selected, ui.now, threads, has_unread)
         };
         let (channels, direct): (Vec<_>, Vec<_>) = threads
             .iter()
@@ -525,6 +588,8 @@ impl Sidebar {
                                 .text_size(views::TEXT_CAPTION)
                                 .text_color(muted)
                                 .label("Mark all read")
+                                .disabled(!has_unread)
+                                .when(!has_unread, |b| b.tooltip("No unread messages"))
                                 .on_click(move |_, _, cx| {
                                     ui_mark_all.update(cx, |ui, cx| ui.mark_all_read(cx));
                                 }),
@@ -774,6 +839,27 @@ impl Sidebar {
     }
 }
 
+/// Builds the sidebar preview line for `summary`, prefixing the trimmed sender
+/// name on channel threads when present.
+fn row_preview(summary: &ThreadSummary) -> String {
+    let Some(text) = summary.last_text.as_deref() else {
+        return String::new();
+    };
+
+    if text.is_empty() {
+        return String::new();
+    }
+
+    if matches!(summary.thread, ThreadId::Channel(_))
+        && let Some(sender) = summary.last_sender.as_deref()
+        && !sender.trim().is_empty()
+    {
+        return format!("{}: {text}", sender.trim());
+    }
+
+    text.to_string()
+}
+
 /// A left-aligned menu item button whose visible text is recorded for UI tests.
 fn menu_button(id: impl Into<ElementId>, label: impl Into<SharedString>, bold: bool) -> Button {
     let label: SharedString = label.into();
@@ -852,5 +938,79 @@ impl Render for Sidebar {
             .child(self.render_threads(cx))
             .child(self.render_footer(cx))
             .when_some(menu, |d, m| d.child(m))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn summary(thread: ThreadId, sender: Option<&str>, text: Option<&str>) -> ThreadSummary {
+        ThreadSummary {
+            thread,
+            title: String::new(),
+            last_sender: sender.map(str::to_string),
+            last_text: text.map(str::to_string),
+            last_at: None,
+            unread: 0,
+            notify: NotifyMode::Default,
+            archived: false,
+        }
+    }
+
+    mod row_preview {
+        use super::*;
+
+        #[test]
+        fn should_prefix_trimmed_sender_on_channels_only() {
+            assert_eq!(
+                row_preview(&summary(ThreadId::Channel(0), Some("Alice"), Some("Hi"))),
+                "Alice: Hi"
+            );
+            assert_eq!(
+                row_preview(&summary(
+                    ThreadId::Channel(0),
+                    Some("  Alice  "),
+                    Some("Hi")
+                )),
+                "Alice: Hi"
+            );
+            assert_eq!(
+                row_preview(&summary(ThreadId::Channel(0), Some(""), Some("Hi"))),
+                "Hi"
+            );
+            assert_eq!(
+                row_preview(&summary(ThreadId::Channel(0), Some("   "), Some("Hi"))),
+                "Hi"
+            );
+            assert_eq!(
+                row_preview(&summary(ThreadId::Channel(0), None, Some("Hi"))),
+                "Hi"
+            );
+            assert_eq!(
+                row_preview(&summary(
+                    ThreadId::Contact("a1".repeat(6)),
+                    None,
+                    Some("Hi")
+                )),
+                "Hi"
+            );
+            assert_eq!(
+                row_preview(&summary(
+                    ThreadId::Contact("a1".repeat(6)),
+                    Some("Alice"),
+                    Some("Hi")
+                )),
+                "Hi"
+            );
+            assert_eq!(
+                row_preview(&summary(ThreadId::Channel(0), Some("Alice"), None)),
+                ""
+            );
+            assert_eq!(
+                row_preview(&summary(ThreadId::Channel(0), Some("Alice"), Some(""))),
+                ""
+            );
+        }
     }
 }

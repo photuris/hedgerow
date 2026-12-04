@@ -71,6 +71,32 @@ gpui_kit::actions!(
         OpenSettings,
         /// Close the topmost layer or view.
         Close,
+        /// Select the next visible conversation in sidebar order.
+        NextThread,
+        /// Select the previous visible conversation in sidebar order.
+        PrevThread,
+        /// Select the next visible conversation with unread messages.
+        NextUnreadThread,
+        /// Select the previous visible conversation with unread messages.
+        PrevUnreadThread,
+        /// Select the 1st visible conversation in sidebar order.
+        SelectThread1,
+        /// Select the 2nd visible conversation in sidebar order.
+        SelectThread2,
+        /// Select the 3rd visible conversation in sidebar order.
+        SelectThread3,
+        /// Select the 4th visible conversation in sidebar order.
+        SelectThread4,
+        /// Select the 5th visible conversation in sidebar order.
+        SelectThread5,
+        /// Select the 6th visible conversation in sidebar order.
+        SelectThread6,
+        /// Select the 7th visible conversation in sidebar order.
+        SelectThread7,
+        /// Select the 8th visible conversation in sidebar order.
+        SelectThread8,
+        /// Select the 9th visible conversation in sidebar order.
+        SelectThread9,
     ]
 );
 
@@ -94,6 +120,17 @@ pub fn key_bindings() -> Vec<KeyBinding> {
     } else {
         "ctrl-,"
     };
+    let global = Some("(Shell || (Shell > Input)) && !Modal");
+    let digits: [&'static str; 9] = if cfg!(target_os = "macos") {
+        [
+            "cmd-1", "cmd-2", "cmd-3", "cmd-4", "cmd-5", "cmd-6", "cmd-7", "cmd-8", "cmd-9",
+        ]
+    } else {
+        [
+            "ctrl-1", "ctrl-2", "ctrl-3", "ctrl-4", "ctrl-5", "ctrl-6", "ctrl-7", "ctrl-8",
+            "ctrl-9",
+        ]
+    };
 
     vec![
         KeyBinding::new(
@@ -101,17 +138,22 @@ pub fn key_bindings() -> Vec<KeyBinding> {
             ToggleSidebar,
             Some("Shell && !Input && !Main && !Modal"),
         ),
-        KeyBinding::new(
-            search,
-            FocusSearch,
-            Some("(Shell || (Shell > Input)) && !Modal"),
-        ),
-        KeyBinding::new(
-            settings,
-            OpenSettings,
-            Some("(Shell || (Shell > Input)) && !Modal"),
-        ),
+        KeyBinding::new(search, FocusSearch, global),
+        KeyBinding::new(settings, OpenSettings, global),
         KeyBinding::new("escape", Close, Some("Shell || (Shell > Input)")),
+        KeyBinding::new("alt-down", NextThread, global),
+        KeyBinding::new("alt-up", PrevThread, global),
+        KeyBinding::new("alt-shift-down", NextUnreadThread, global),
+        KeyBinding::new("alt-shift-up", PrevUnreadThread, global),
+        KeyBinding::new(digits[0], SelectThread1, global),
+        KeyBinding::new(digits[1], SelectThread2, global),
+        KeyBinding::new(digits[2], SelectThread3, global),
+        KeyBinding::new(digits[3], SelectThread4, global),
+        KeyBinding::new(digits[4], SelectThread5, global),
+        KeyBinding::new(digits[5], SelectThread6, global),
+        KeyBinding::new(digits[6], SelectThread7, global),
+        KeyBinding::new(digits[7], SelectThread8, global),
+        KeyBinding::new(digits[8], SelectThread9, global),
     ]
 }
 
@@ -226,6 +268,75 @@ pub fn window_title(unread: u32) -> String {
     } else {
         format!("({unread}) Hedgerow")
     }
+}
+
+/// Returns every thread visible in the sidebar's main lists in exact sidebar
+/// order: all channel threads first, followed by non-archived contact threads.
+pub fn visible_threads(threads: &[ThreadSummary]) -> Vec<&ThreadSummary> {
+    let mut visible: Vec<&ThreadSummary> = threads
+        .iter()
+        .filter(|t| matches!(t.thread, ThreadId::Channel(_)))
+        .collect();
+
+    visible.extend(
+        threads
+            .iter()
+            .filter(|t| matches!(t.thread, ThreadId::Contact(_)) && !t.archived),
+    );
+
+    visible
+}
+
+/// Steps from `current` through [`visible_threads`] forward or backward,
+/// wrapping around. When `unread_only` is `true`, returns the first visible
+/// thread with `unread > 0` encountered from the next position (or `None` when
+/// none is unread).
+pub fn step_thread(
+    threads: &[ThreadSummary],
+    current: Option<&ThreadId>,
+    forward: bool,
+    unread_only: bool,
+) -> Option<ThreadId> {
+    let visible = visible_threads(threads);
+    let len = visible.len();
+
+    if len == 0 {
+        return None;
+    }
+
+    let pos = current.and_then(|cur| visible.iter().position(|t| &t.thread == cur));
+    let start = match (pos, forward) {
+        (Some(i), true) => (i + 1) % len,
+        (Some(i), false) => (i + len - 1) % len,
+        (None, true) => 0,
+        (None, false) => len - 1,
+    };
+
+    if !unread_only {
+        return Some(visible[start].thread.clone());
+    }
+
+    for offset in 0..len {
+        let idx = if forward {
+            (start + offset) % len
+        } else {
+            (start + len - offset) % len
+        };
+
+        if visible[idx].unread > 0 {
+            return Some(visible[idx].thread.clone());
+        }
+    }
+
+    None
+}
+
+/// Returns the `index`-th thread in [`visible_threads`], or `None` when out of
+/// bounds.
+pub fn nth_thread(threads: &[ThreadSummary], index: usize) -> Option<ThreadId> {
+    visible_threads(threads)
+        .get(index)
+        .map(|t| t.thread.clone())
 }
 
 /// The node whose data the views show: the connected device, else the one
@@ -1136,6 +1247,29 @@ impl Ui {
 
         self.bump(cx);
     }
+
+    /// Selects the next or previous visible conversation in sidebar order,
+    /// optionally skipping conversations with zero unread messages.
+    fn step_thread_view(&mut self, forward: bool, unread_only: bool, cx: &mut Context<Ui>) {
+        let threads = self.cached_threads();
+        let current = match &self.view {
+            View::Thread(thread) => Some(thread),
+            _ => None,
+        };
+
+        if let Some(target) = step_thread(&threads, current, forward, unread_only) {
+            self.select(target, cx);
+        }
+    }
+
+    /// Selects the `index`-th visible conversation in sidebar order, if present.
+    fn select_nth_thread(&mut self, index: usize, cx: &mut Context<Ui>) {
+        let threads = self.cached_threads();
+
+        if let Some(target) = nth_thread(&threads, index) {
+            self.select(target, cx);
+        }
+    }
 }
 
 /// Root view of the Hedgerow window: owns [`Ui`], the sidebar, resizable
@@ -1834,6 +1968,49 @@ impl Render for Shell {
                     cx.propagate();
                 }
             }))
+            .on_action(cx.listener(|this, _: &NextThread, _, cx| {
+                this.ui
+                    .update(cx, |ui, cx| ui.step_thread_view(true, false, cx));
+            }))
+            .on_action(cx.listener(|this, _: &PrevThread, _, cx| {
+                this.ui
+                    .update(cx, |ui, cx| ui.step_thread_view(false, false, cx));
+            }))
+            .on_action(cx.listener(|this, _: &NextUnreadThread, _, cx| {
+                this.ui
+                    .update(cx, |ui, cx| ui.step_thread_view(true, true, cx));
+            }))
+            .on_action(cx.listener(|this, _: &PrevUnreadThread, _, cx| {
+                this.ui
+                    .update(cx, |ui, cx| ui.step_thread_view(false, true, cx));
+            }))
+            .on_action(cx.listener(|this, _: &SelectThread1, _, cx| {
+                this.ui.update(cx, |ui, cx| ui.select_nth_thread(0, cx));
+            }))
+            .on_action(cx.listener(|this, _: &SelectThread2, _, cx| {
+                this.ui.update(cx, |ui, cx| ui.select_nth_thread(1, cx));
+            }))
+            .on_action(cx.listener(|this, _: &SelectThread3, _, cx| {
+                this.ui.update(cx, |ui, cx| ui.select_nth_thread(2, cx));
+            }))
+            .on_action(cx.listener(|this, _: &SelectThread4, _, cx| {
+                this.ui.update(cx, |ui, cx| ui.select_nth_thread(3, cx));
+            }))
+            .on_action(cx.listener(|this, _: &SelectThread5, _, cx| {
+                this.ui.update(cx, |ui, cx| ui.select_nth_thread(4, cx));
+            }))
+            .on_action(cx.listener(|this, _: &SelectThread6, _, cx| {
+                this.ui.update(cx, |ui, cx| ui.select_nth_thread(5, cx));
+            }))
+            .on_action(cx.listener(|this, _: &SelectThread7, _, cx| {
+                this.ui.update(cx, |ui, cx| ui.select_nth_thread(6, cx));
+            }))
+            .on_action(cx.listener(|this, _: &SelectThread8, _, cx| {
+                this.ui.update(cx, |ui, cx| ui.select_nth_thread(7, cx));
+            }))
+            .on_action(cx.listener(|this, _: &SelectThread9, _, cx| {
+                this.ui.update(cx, |ui, cx| ui.select_nth_thread(8, cx));
+            }))
             .relative()
             .size_full()
             .flex()
@@ -2064,7 +2241,7 @@ mod tests {
         fn should_bind_the_three_chords() {
             let bindings = super::super::key_bindings();
 
-            assert_eq!(bindings.len(), 4);
+            assert_eq!(bindings.len(), 17);
 
             let os = host_os();
             let toggle_pred = Rc::new(
@@ -2108,6 +2285,39 @@ mod tests {
             assert!(bindings[3].action().as_any().is::<Close>());
             assert_eq!(bindings[3].predicate(), Some(Rc::clone(&close_pred)));
 
+            type ActionCheck = fn(&dyn gpui_kit::Action) -> bool;
+
+            let nav_cases: [(usize, &str, ActionCheck); 13] = [
+                (4, "alt-down", |a| a.as_any().is::<NextThread>()),
+                (5, "alt-up", |a| a.as_any().is::<PrevThread>()),
+                (6, "alt-shift-down", |a| a.as_any().is::<NextUnreadThread>()),
+                (7, "alt-shift-up", |a| a.as_any().is::<PrevUnreadThread>()),
+                (8, "secondary-1", |a| a.as_any().is::<SelectThread1>()),
+                (9, "secondary-2", |a| a.as_any().is::<SelectThread2>()),
+                (10, "secondary-3", |a| a.as_any().is::<SelectThread3>()),
+                (11, "secondary-4", |a| a.as_any().is::<SelectThread4>()),
+                (12, "secondary-5", |a| a.as_any().is::<SelectThread5>()),
+                (13, "secondary-6", |a| a.as_any().is::<SelectThread6>()),
+                (14, "secondary-7", |a| a.as_any().is::<SelectThread7>()),
+                (15, "secondary-8", |a| a.as_any().is::<SelectThread8>()),
+                (16, "secondary-9", |a| a.as_any().is::<SelectThread9>()),
+            ];
+
+            for (idx, chord, is_action) in nav_cases {
+                assert_eq!(bindings[idx].keystrokes().len(), 1, "{chord}");
+                assert_eq!(
+                    bindings[idx].keystrokes()[0].inner(),
+                    &Keystroke::parse_with_os(chord, os).unwrap(),
+                    "{chord}"
+                );
+                assert!(is_action(bindings[idx].action()), "{chord}");
+                assert_eq!(
+                    bindings[idx].predicate(),
+                    Some(Rc::clone(&global_pred)),
+                    "{chord}"
+                );
+            }
+
             // Verify predicate depth matching across Shell, Main, Input, and Modal.
             assert!(toggle_pred.depth_of(&contexts(&["Shell"])).is_some());
             assert!(
@@ -2149,6 +2359,182 @@ mod tests {
                 close_pred.depth_of(&contexts(&["Shell", "Modal", "Input"])),
                 Some(3)
             );
+        }
+    }
+
+    mod thread_nav {
+        use super::*;
+
+        fn summary(thread: ThreadId, unread: u32, archived: bool) -> ThreadSummary {
+            ThreadSummary {
+                thread,
+                title: String::new(),
+                last_sender: None,
+                last_text: None,
+                last_at: None,
+                unread,
+                notify: NotifyMode::Default,
+                archived,
+            }
+        }
+
+        fn contact(seed: &str) -> ThreadId {
+            ThreadId::Contact(seed.repeat(6))
+        }
+
+        #[test]
+        fn should_order_channels_then_non_archived_contacts() {
+            assert!(visible_threads(&[]).is_empty());
+
+            let threads = vec![
+                summary(contact("a1"), 1, false),
+                summary(ThreadId::Channel(0), 0, false),
+                summary(contact("b2"), 3, true),
+                summary(ThreadId::Channel(2), 2, false),
+                summary(contact("c3"), 0, false),
+            ];
+            let ids: Vec<ThreadId> = visible_threads(&threads)
+                .into_iter()
+                .map(|t| t.thread.clone())
+                .collect();
+
+            assert_eq!(
+                ids,
+                vec![
+                    ThreadId::Channel(0),
+                    ThreadId::Channel(2),
+                    contact("a1"),
+                    contact("c3"),
+                ]
+            );
+        }
+
+        #[test]
+        fn should_step_through_zero_one_and_multiple_threads_with_wrap() {
+            assert_eq!(step_thread(&[], None, true, false), None);
+            assert_eq!(step_thread(&[], None, false, false), None);
+
+            let single = vec![summary(ThreadId::Channel(0), 0, false)];
+
+            assert_eq!(
+                step_thread(&single, Some(&ThreadId::Channel(0)), true, false),
+                Some(ThreadId::Channel(0))
+            );
+            assert_eq!(
+                step_thread(&single, Some(&ThreadId::Channel(0)), false, false),
+                Some(ThreadId::Channel(0))
+            );
+            assert_eq!(
+                step_thread(&single, None, true, false),
+                Some(ThreadId::Channel(0))
+            );
+            assert_eq!(
+                step_thread(&single, None, false, false),
+                Some(ThreadId::Channel(0))
+            );
+
+            let threads = vec![
+                summary(ThreadId::Channel(0), 0, false),
+                summary(ThreadId::Channel(1), 0, false),
+                summary(contact("a1"), 1, false),
+                summary(contact("b2"), 2, true),
+            ];
+
+            // Absent current selects first forward, last non-archived backward.
+            assert_eq!(
+                step_thread(&threads, None, true, false),
+                Some(ThreadId::Channel(0))
+            );
+            assert_eq!(
+                step_thread(&threads, None, false, false),
+                Some(contact("a1"))
+            );
+            assert_eq!(
+                step_thread(&threads, Some(&contact("b2")), true, false),
+                Some(ThreadId::Channel(0))
+            );
+
+            // Forward and backward wrap across visible threads only.
+            assert_eq!(
+                step_thread(&threads, Some(&ThreadId::Channel(0)), true, false),
+                Some(ThreadId::Channel(1))
+            );
+            assert_eq!(
+                step_thread(&threads, Some(&contact("a1")), true, false),
+                Some(ThreadId::Channel(0))
+            );
+            assert_eq!(
+                step_thread(&threads, Some(&ThreadId::Channel(0)), false, false),
+                Some(contact("a1"))
+            );
+            assert_eq!(
+                step_thread(&threads, Some(&contact("a1")), false, false),
+                Some(ThreadId::Channel(1))
+            );
+        }
+
+        #[test]
+        fn should_step_only_to_visible_unread_threads() {
+            let all_read = vec![
+                summary(ThreadId::Channel(0), 0, false),
+                summary(contact("a1"), 0, false),
+                summary(contact("b2"), 5, true),
+            ];
+
+            assert_eq!(step_thread(&all_read, None, true, true), None);
+            assert_eq!(step_thread(&all_read, None, false, true), None);
+            assert_eq!(
+                step_thread(&all_read, Some(&ThreadId::Channel(0)), true, true),
+                None
+            );
+
+            let mixed = vec![
+                summary(ThreadId::Channel(0), 0, false),
+                summary(ThreadId::Channel(1), 2, false),
+                summary(ThreadId::Channel(2), 0, false),
+                summary(contact("a1"), 1, false),
+                summary(contact("b2"), 4, true),
+                summary(contact("c3"), 0, false),
+            ];
+
+            assert_eq!(
+                step_thread(&mixed, None, true, true),
+                Some(ThreadId::Channel(1))
+            );
+            assert_eq!(step_thread(&mixed, None, false, true), Some(contact("a1")));
+            assert_eq!(
+                step_thread(&mixed, Some(&ThreadId::Channel(1)), true, true),
+                Some(contact("a1"))
+            );
+            assert_eq!(
+                step_thread(&mixed, Some(&contact("a1")), true, true),
+                Some(ThreadId::Channel(1))
+            );
+            assert_eq!(
+                step_thread(&mixed, Some(&contact("a1")), false, true),
+                Some(ThreadId::Channel(1))
+            );
+            assert_eq!(
+                step_thread(&mixed, Some(&ThreadId::Channel(1)), false, true),
+                Some(contact("a1"))
+            );
+        }
+
+        #[test]
+        fn should_select_nth_visible_thread_skipping_archived() {
+            assert_eq!(nth_thread(&[], 0), None);
+
+            let threads = vec![
+                summary(contact("a1"), 1, false),
+                summary(ThreadId::Channel(0), 0, false),
+                summary(contact("b2"), 2, true),
+                summary(contact("c3"), 0, false),
+            ];
+
+            assert_eq!(nth_thread(&threads, 0), Some(ThreadId::Channel(0)));
+            assert_eq!(nth_thread(&threads, 1), Some(contact("a1")));
+            assert_eq!(nth_thread(&threads, 2), Some(contact("c3")));
+            assert_eq!(nth_thread(&threads, 3), None);
         }
     }
 }

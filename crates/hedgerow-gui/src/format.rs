@@ -240,6 +240,17 @@ pub fn chord(key: &str) -> String {
     }
 }
 
+/// Coarse charge tier for colouring the sidebar battery indicator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BatteryLevel {
+    /// 25 % or above.
+    Normal,
+    /// 15 % to 24 %.
+    Low,
+    /// Below 15 %.
+    Critical,
+}
+
 /// Battery charge from its voltage: linear from 3300 mV (0 %) to 4200 mV
 /// (100 %), clamped.
 pub fn battery_percent(mv: u16) -> u8 {
@@ -247,6 +258,21 @@ pub fn battery_percent(mv: u16) -> u8 {
     let above = u32::from(mv.clamp(BATTERY_EMPTY_MV, BATTERY_FULL_MV) - BATTERY_EMPTY_MV);
 
     u8::try_from((above * 100 + span / 2) / span).unwrap_or(100)
+}
+
+/// Maps battery voltage `mv` to its [`BatteryLevel`] cue: `< 15` is
+/// [`BatteryLevel::Critical`], `< 25` is [`BatteryLevel::Low`], else
+/// [`BatteryLevel::Normal`].
+pub fn battery_level(mv: u16) -> BatteryLevel {
+    let pct = battery_percent(mv);
+
+    if pct < 15 {
+        BatteryLevel::Critical
+    } else if pct < 25 {
+        BatteryLevel::Low
+    } else {
+        BatteryLevel::Normal
+    }
 }
 
 /// The time to show for `m`: the sender's clock when it is plausible
@@ -629,6 +655,31 @@ mod tests {
             assert_eq!(battery_percent(0), 0);
             assert_eq!(battery_percent(3000), 0);
             assert_eq!(battery_percent(4500), 100);
+        }
+    }
+
+    mod battery_level {
+        use super::*;
+
+        #[test]
+        fn should_classify_critical_low_and_normal_at_thresholds() {
+            let cases = [
+                (3300, 0, BatteryLevel::Critical),
+                (3426, 14, BatteryLevel::Critical),
+                (3435, 15, BatteryLevel::Low),
+                (3516, 24, BatteryLevel::Low),
+                (3525, 25, BatteryLevel::Normal),
+                (4200, 100, BatteryLevel::Normal),
+            ];
+
+            for (mv, expected_pct, expected_level) in cases {
+                assert_eq!(battery_percent(mv), expected_pct, "{mv} mV");
+                assert_eq!(
+                    battery_level(mv),
+                    expected_level,
+                    "{mv} mV ({expected_pct}%)"
+                );
+            }
         }
     }
 

@@ -1865,3 +1865,253 @@ fn search_clears_retained_hits_on_node_switch_and_channel_replacement(cx: &mut T
         );
     }
 }
+
+#[gpui_kit::test]
+fn keyboard_nav_switches_threads_unread_and_number_chords_and_respects_modal(
+    cx: &mut TestAppContext,
+) {
+    let f = setup("thread:channel:0", cx);
+    let bob = ThreadId::Contact("b2".repeat(6));
+    let press_key = |cx: &mut TestAppContext, key: &str| {
+        cx.update_window(f.window, |_, window, cx| {
+            window.press(key, cx);
+        })
+        .expect("press key");
+        settle(cx, f.window);
+    };
+
+    // Opening Channel(0) marked Public read; Alt+Down moves to Channel(1) (#test)
+    // and marks it read, then Alt+Up returns to Channel(0).
+    assert_eq!(
+        cx.update(|cx| f.ui.read(cx).view.clone()),
+        View::Thread(ThreadId::Channel(0))
+    );
+
+    press_key(cx, "alt-down");
+    assert_eq!(
+        cx.update(|cx| f.ui.read(cx).view.clone()),
+        View::Thread(ThreadId::Channel(1))
+    );
+
+    press_key(cx, "alt-up");
+    assert_eq!(
+        cx.update(|cx| f.ui.read(cx).view.clone()),
+        View::Thread(ThreadId::Channel(0))
+    );
+
+    // Move to Channel(1), then Alt+Shift+Down must skip read Channel(2) (#local)
+    // and land on unread Contact(Alice).
+    press_key(cx, "alt-down");
+    assert_eq!(
+        cx.update(|cx| f.ui.read(cx).view.clone()),
+        View::Thread(ThreadId::Channel(1))
+    );
+
+    press_key(cx, "alt-shift-down");
+    assert_eq!(
+        cx.update(|cx| f.ui.read(cx).view.clone()),
+        View::Thread(alice()),
+        "Alt+Shift+Down must skip read #local and jump to unread Alice"
+    );
+
+    // Number chords select 1st (Public) and 5th (Bob) visible threads.
+    press_chord(cx, &f, "1");
+    assert_eq!(
+        cx.update(|cx| f.ui.read(cx).view.clone()),
+        View::Thread(ThreadId::Channel(0))
+    );
+
+    press_chord(cx, &f, "5");
+    assert_eq!(
+        cx.update(|cx| f.ui.read(cx).view.clone()),
+        View::Thread(bob)
+    );
+
+    // Switch to Contacts, open the Remove contact confirmation modal, and verify
+    // Alt+Down is blocked by !Modal.
+    in_app(cx, &f, |ui, cx| {
+        ui.view = View::Contacts;
+        cx.notify();
+    });
+    settle(cx, f.window);
+
+    let first_key = f.fake.state().contacts[0].public_key.clone();
+    let contact_row = views::keyed_id("contact-row", first_key);
+    let remove = super::button_in(cx, f.window, contact_row, "Remove");
+    let remove_pos = remove.bounds().center();
+
+    cx.update_window(f.window, |_, window, cx| {
+        let modifiers = window.modifiers();
+
+        window.dispatch_event(
+            MouseMoveEvent {
+                position: remove_pos,
+                pressed_button: None,
+                modifiers,
+            }
+            .to_platform_input(),
+            cx,
+        );
+        window.dispatch_event(
+            MouseDownEvent {
+                button: MouseButton::Left,
+                position: remove_pos,
+                modifiers,
+                click_count: 1,
+                first_mouse: false,
+            }
+            .to_platform_input(),
+            cx,
+        );
+        window.dispatch_event(
+            MouseUpEvent {
+                button: MouseButton::Left,
+                position: remove_pos,
+                modifiers,
+                click_count: 1,
+            }
+            .to_platform_input(),
+            cx,
+        );
+    })
+    .expect("click remove contact");
+    settle(cx, f.window);
+
+    assert!(
+        cx.update_window(f.window, |_, window, _| window.try_find("dialog").is_some())
+            .unwrap(),
+        "remove confirmation modal must be open"
+    );
+
+    press_key(cx, "alt-down");
+    assert_eq!(
+        cx.update(|cx| f.ui.read(cx).view.clone()),
+        View::Contacts,
+        "Alt+Down must not switch threads while a Modal dialog is open"
+    );
+}
+
+#[gpui_kit::test]
+fn sidebar_polish_conn_chip_search_clear_sender_preview_and_mark_all_read(cx: &mut TestAppContext) {
+    let f = setup("contacts", cx);
+
+    // Channel row preview shows sender name before the latest message.
+    let public_texts = texts_in(cx, f.window, thread_row_id(&ThreadId::Channel(0)));
+
+    assert!(
+        public_texts
+            .iter()
+            .any(|t| t == "Alice: Net starts at 8pm on 910.525."),
+        "Public row must include sender name in preview: {public_texts:?}"
+    );
+
+    // Search clear button appears when search is non-empty and clears search on click.
+    assert!(
+        cx.update_window(f.window, |_, window, _| {
+            window.try_find("search-clear").is_none()
+        })
+        .unwrap(),
+        "search-clear must be hidden when search is empty"
+    );
+
+    search_for(cx, &f, "net");
+    assert!(matches!(
+        cx.update(|cx| f.ui.read(cx).view.clone()),
+        View::Search(_)
+    ));
+    assert!(
+        cx.update_window(f.window, |_, window, _| {
+            window.try_find("search-clear").is_some()
+        })
+        .unwrap(),
+        "search-clear must appear when search has text"
+    );
+
+    raw_click(cx, f.window, "search-clear");
+    settle(cx, f.window);
+    assert_eq!(value_of(cx, f.window, "search"), "");
+    assert!(cx.update(|cx| f.ui.read(cx).search.is_empty()));
+    assert_eq!(cx.update(|cx| f.ui.read(cx).view.clone()), View::Contacts);
+    assert!(
+        cx.update_window(f.window, |_, window, _| {
+            window.try_find("search-clear").is_none()
+        })
+        .unwrap(),
+        "search-clear must hide again after clearing"
+    );
+
+    // Clicking conn-chip while connected opens Settings(Device).
+    raw_click(cx, f.window, "conn-chip");
+    settle(cx, f.window);
+    assert_eq!(
+        cx.update(|cx| f.ui.read(cx).view.clone()),
+        View::Settings(SettingsTab::Device)
+    );
+
+    // Switch to Contacts, disconnect, and click inline Reconnect: must reconnect
+    // without bubbling to conn-chip's Settings(Connection) handler.
+    in_app(cx, &f, |ui, cx| {
+        ui.view = View::Contacts;
+        cx.notify();
+    });
+    settle(cx, f.window);
+
+    f.session.send(Command::Disconnect);
+    wait_session(&f, |s| *s == ConnState::Disconnected);
+    settle(cx, f.window);
+
+    assert!(
+        cx.update_window(f.window, |_, window, _| {
+            window.try_find("conn-reconnect").is_some()
+        })
+        .unwrap(),
+        "conn-reconnect button must appear while disconnected"
+    );
+
+    raw_click(cx, f.window, "conn-reconnect");
+    wait_session(&f, |s| matches!(s, ConnState::Connected(_)));
+    settle(cx, f.window);
+
+    assert!(
+        cx.update(|cx| matches!(f.ui.read(cx).state, ConnState::Connected(_))),
+        "clicking conn-reconnect must reconnect the session"
+    );
+    assert_eq!(
+        cx.update(|cx| f.ui.read(cx).view.clone()),
+        View::Contacts,
+        "clicking conn-reconnect must stop propagation and keep the current view"
+    );
+
+    // Disconnect again on Contacts and click conn-chip outside conn-reconnect:
+    // must open Settings(Connection).
+    f.session.send(Command::Disconnect);
+    wait_session(&f, |s| *s == ConnState::Disconnected);
+    settle(cx, f.window);
+
+    raw_click(cx, f.window, "conn-name");
+    settle(cx, f.window);
+    assert_eq!(
+        cx.update(|cx| f.ui.read(cx).view.clone()),
+        View::Settings(SettingsTab::Connection)
+    );
+
+    // Reconnect and click Mark all read: unread drops to 0 and button disables.
+    f.session.send(Command::Connect);
+    wait_session(&f, |s| matches!(s, ConnState::Connected(_)));
+    settle(cx, f.window);
+
+    assert!(cx.update(|cx| f.ui.read(cx).cached_unread_total()) > 0);
+    assert_ne!(
+        button(cx, f.window, "Mark all read", false).disabled(),
+        Some(true),
+        "mark-all-read must be enabled while unread messages exist"
+    );
+
+    click_button(cx, &f, "Mark all read");
+    assert_eq!(cx.update(|cx| f.ui.read(cx).cached_unread_total()), 0);
+    assert_eq!(
+        button(cx, f.window, "Mark all read", false).disabled(),
+        Some(true),
+        "mark-all-read must be disabled when total unread is 0"
+    );
+}
