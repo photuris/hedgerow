@@ -15,12 +15,16 @@ servers, repeater administration, and telemetry are not in it yet.
 - Connects over Bluetooth LE, USB serial, or TCP (WiFi companion firmware).
   You pick the transport in Settings > Connection.
 - Shows channels and direct-message threads in a sidebar with unread
-  badges. The window title shows the total unread count.
-- Chat view with day separators, sender names, delivery state for direct
-  messages (pending, sent, delivered, failed), and Retry for failed sends.
-  Each channel sender gets a stable color: the name and a light tint of the
-  bubble share one hue, chosen to keep text readable in light and dark
-  themes.
+  badges, channel previews with sender names, and an interactive connection
+  chip (click to open Device or Connection settings, with a quick Reconnect
+  button when offline). The window title shows the total unread count.
+- Virtualized chat view with day separators, sender names, delivery state
+  for direct messages (pending, sent, delivered, failed), per-thread drafts,
+  "Load older messages" pagination, and smart auto-scroll with a "Jump to
+  latest" pill when scrolled up. Right-click a message to copy its text,
+  mention `@[Sender]` in channels, or Retry a failed send. Each channel
+  sender gets a stable color: the name and a light tint of the bubble share
+  one hue, chosen to keep text readable in light and dark themes.
 - Marks a thread read when you open it. Right-click a thread to mark it
   read or unread, or use "Mark all read".
 - Archives a direct-message thread: right-click it and choose Archive. The
@@ -34,14 +38,18 @@ servers, repeater administration, and telemetry are not in it yet.
   the sidebar (or press Ctrl+F, Cmd+F on macOS) to list matching messages,
   newest first, up to 200. The match covers message text and sender names,
   and ignores ASCII case. Click a result to open its thread at that
-  message. Escape clears the box and brings back the view you were in.
+  message. Click the clear button or press Escape to clear the box and bring
+  back the view you were in.
 - The sidebar resizes and collapses. Drag the divider between the sidebar
   and the main area to set its width (180 to 480 px, saved in
   `config.toml` as `ui.sidebar_width`). Press Ctrl+B (Cmd+B on macOS) or
   use the panel button to hide or show it. The collapsed state is not
   saved.
-- Ctrl+, (Cmd+, on macOS) opens Settings. Buttons with a shortcut show it
-  in their tooltip.
+- Keyboard navigation: Alt+Up and Alt+Down cycle conversations,
+  Alt+Shift+Up and Alt+Shift+Down jump between unread conversations,
+  Ctrl+1..Ctrl+9 (Cmd+1..Cmd+9 on macOS) switch directly to a visible
+  thread, and Ctrl+, (Cmd+, on macOS) opens Settings. Buttons with a
+  shortcut show it in their tooltip.
 - Raises desktop notifications for direct messages and for channel
   messages that mention your radio's name (`@[Name]` or `@Name`), while
   the window does not have focus. Each conversation raises at most one
@@ -51,8 +59,11 @@ servers, repeater administration, and telemetry are not in it yet.
   on every message, or never; a direct thread can notify or be muted. A
   muted conversation shows a crossed-out bell. On Linux, clicking a
   notification opens its conversation.
-- Contacts: search, filter by kind, message, share as a `meshcore://`
-  URI, import a URI, reset a path, remove, and send adverts.
+- Virtualized contacts list: search, filter by kind, sort by Kind, Name,
+  Path, or Heard, click a key prefix to copy the full public key, see
+  contact table capacity warnings on radios that report an exact limit
+  below 255, message, share as a `meshcore://` URI, import a URI, reset a
+  path, remove, and send adverts.
 - Channels: add hashtag channels (the key comes from the name), add
   private channels with a generated or pasted key, and remove channels.
 - Device settings: name, TX power, frequency, bandwidth, spreading factor,
@@ -201,8 +212,9 @@ cargo run -p hedgerow-core --example probe -- --ble AA:BB:CC:DD:EE:FF
   the attempt finishes.
 - `meshcore-rs` reports a contact capacity of at most 255. The device
   panel shows `≥255` for that value.
-- The GUI reads the store on the UI thread. Long database writes can
-  stall the UI for a moment.
+- Views read from revision-keyed caches over a dedicated SQLite WAL reader
+  and message search runs off the UI thread, though initial cache refreshes
+  and chat history loads still read SQLite synchronously on cache misses.
 - Direct messages are not resent automatically. Use Retry on a failed
   message.
 - Some radios reboot when a program opens their USB serial port. The
