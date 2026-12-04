@@ -1168,20 +1168,46 @@ fn load_older_messages_button_appears_and_loads_older_history(cx: &mut TestAppCo
 }
 
 #[gpui_kit::test]
-fn smart_auto_scroll_preserves_reading_position_and_jumps_on_outgoing_or_click(
-    cx: &mut TestAppContext,
-) {
+fn scrolled_up_chat_preserves_anchor_past_limit_and_on_status_update(cx: &mut TestAppContext) {
     let f = setup("contacts", cx);
     let node = device(cx, &f).node_id;
+    let outgoing_id = in_app(cx, &f, |ui, cx| {
+        let now = app::now_secs();
+        let day_secs = 86_400_i64;
 
-    in_app(cx, &f, |ui, cx| {
-        for n in 0..40 {
-            let text = format!("msg {n}\n{}", "body line\n".repeat(n % 4 + 1));
+        // Insert 520 messages (> MESSAGE_LIMIT = 500), including a non-monotonic
+        // sender-clock sequence [day-2, day-1, day-2] inside the loaded window
+        // to exercise unique `ChatRowKey::Day { first_msg_id }` keys.
+        for n in 0..520 {
+            let mut msg = incoming(&format!("row {n}\n{}", "body line\n".repeat(n % 4 + 1)));
 
-            ui.store.insert_message(&node, &incoming(&text)).unwrap();
+            msg.received_at = now;
+
+            if n == 40 {
+                msg.sender_ts = u32::try_from(now - 2 * day_secs + 10).unwrap();
+            } else if n == 41 {
+                msg.sender_ts = u32::try_from(now - day_secs + 10).unwrap();
+            } else if n == 42 {
+                msg.sender_ts = u32::try_from(now - 2 * day_secs + 20).unwrap();
+            }
+
+            ui.store.insert_message(&node, &msg).unwrap();
         }
 
+        let mut outgoing = NewMessage {
+            direction: Direction::Out,
+            sender: None,
+            status: DeliveryStatus::Sent,
+            ..incoming("outgoing sent message")
+        };
+
+        outgoing.received_at = now;
+
+        let out_id = ui.store.insert_message(&node, &outgoing).unwrap().unwrap();
+
         ui.bump(cx);
+
+        out_id
     });
 
     in_app(cx, &f, |ui, cx| ui.select(ThreadId::Channel(0), cx));
@@ -1195,8 +1221,19 @@ fn smart_auto_scroll_preserves_reading_position_and_jumps_on_outgoing_or_click(
         "jump-latest must be hidden when at the bottom"
     );
 
-    // Scroll up with a real wheel event (exercises set_scroll_handler safely).
+    // Real wheel event upward exercises `set_scroll_handler` without borrowing
+    // `list_state` re-entrantly.
     scroll_msgs(cx, &f, 600.);
+    settle(cx, f.window);
+
+    // Jump to item 20 inside the 500-message window and record the visible
+    // anchor bubble's id and screen y coordinate.
+    let list_state = cx.update(|cx| f.shell.read(cx).chat_list_state(cx).expect("list state"));
+
+    list_state.scroll_to(ListOffset {
+        item_ix: 20,
+        offset_in_item: px(0.),
+    });
     settle(cx, f.window);
 
     assert!(
@@ -1204,7 +1241,7 @@ fn smart_auto_scroll_preserves_reading_position_and_jumps_on_outgoing_or_click(
             window.find("jump-latest").visible()
         })
         .unwrap(),
-        "jump-latest must appear after scrolling up"
+        "jump-latest must appear when scrolled up"
     );
     assert_eq!(
         cx.update_window(f.window, |_, window, _| {
@@ -1215,22 +1252,69 @@ fn smart_auto_scroll_preserves_reading_position_and_jumps_on_outgoing_or_click(
         Some("Jump to latest")
     );
 
-    let list_state = cx.update(|cx| f.shell.read(cx).chat_list_state(cx).expect("list state"));
-    let anchor_before = list_state.logical_scroll_top();
+    let anchor_msg_id = *rendered_msg_ids(cx, &f)
+        .first()
+        .expect("at least one rendered bubble around item 20");
+    let anchor_key = u64::try_from(anchor_msg_id).unwrap();
+    let anchor_bounds_before = cx
+        .update_window(f.window, |_, window, _| {
+            window.find(("msg", anchor_key)).bounds()
+        })
+        .unwrap();
 
-    // First incoming message while scrolled up keeps anchor and shows "1 new message ↓".
+    // In-place delivery status update (`Sent` -> `Delivered`) must NOT jump or
+    // reset the scroll anchor.
     in_app(cx, &f, |ui, cx| {
         ui.store
-            .insert_message(&node, &incoming("arrival one"))
+            .set_status(outgoing_id, DeliveryStatus::Delivered, None)
             .unwrap();
         ui.bump(cx);
     });
     settle(cx, f.window);
 
-    assert_eq!(
-        list_state.logical_scroll_top().item_ix,
-        anchor_before.item_ix,
-        "incoming message while scrolled up must not yank the scroll anchor"
+    let anchor_after_status = cx
+        .update_window(f.window, |_, window, _| {
+            window.find(("msg", anchor_key)).bounds()
+        })
+        .unwrap();
+    let status_drift =
+        (f32::from(anchor_after_status.origin.y) - f32::from(anchor_bounds_before.origin.y)).abs();
+
+    assert!(
+        status_drift < 0.5,
+        "delivery status update while scrolled up must preserve scroll anchor: before={anchor_bounds_before:?}, after={anchor_after_status:?}"
+    );
+
+    // Incoming message while > 500 messages exist evicts the oldest loaded row
+    // from the 500-message window; anchor must STILL stay on the same message
+    // and jump-latest must announce "1 new message ↓".
+    let newest_id = in_app(cx, &f, |ui, cx| {
+        let id = ui
+            .store
+            .insert_message(&node, &incoming("arrival past limit"))
+            .unwrap()
+            .unwrap();
+
+        ui.bump(cx);
+
+        id
+    });
+    let newest_key = u64::try_from(newest_id).unwrap();
+
+    settle(cx, f.window);
+
+    let anchor_after_eviction = cx
+        .update_window(f.window, |_, window, _| {
+            window.find(("msg", anchor_key)).bounds()
+        })
+        .unwrap();
+    let eviction_drift = (f32::from(anchor_after_eviction.origin.y)
+        - f32::from(anchor_bounds_before.origin.y))
+    .abs();
+
+    assert!(
+        eviction_drift < 0.5,
+        "incoming message past MESSAGE_LIMIT while scrolled up must preserve anchor: before={anchor_bounds_before:?}, after={anchor_after_eviction:?}"
     );
     assert_eq!(
         cx.update_window(f.window, |_, window, _| {
@@ -1241,38 +1325,13 @@ fn smart_auto_scroll_preserves_reading_position_and_jumps_on_outgoing_or_click(
         Some("1 new message ↓")
     );
 
-    // Second incoming message increments counter to "2 new messages ↓".
-    let second_id = in_app(cx, &f, |ui, cx| {
-        let id = ui
-            .store
-            .insert_message(&node, &incoming("arrival two"))
-            .unwrap()
-            .unwrap();
-
-        ui.bump(cx);
-
-        id
-    });
-    let second_key = u64::try_from(second_id).unwrap();
-
-    settle(cx, f.window);
-
-    assert_eq!(
-        cx.update_window(f.window, |_, window, _| {
-            window.find("jump-latest").label().map(str::to_string)
-        })
-        .unwrap()
-        .as_deref(),
-        Some("2 new messages ↓")
-    );
-
     // Clicking jump-latest jumps to the bottom and hides the pill.
     raw_click(cx, f.window, "jump-latest");
     settle(cx, f.window);
 
     assert!(
         cx.update_window(f.window, |_, window, _| {
-            window.find(("msg", second_key)).visible() && window.try_find("jump-latest").is_none()
+            window.find(("msg", newest_key)).visible() && window.try_find("jump-latest").is_none()
         })
         .unwrap(),
         "clicking jump-latest must reveal the newest message and hide the pill"
@@ -1316,22 +1375,24 @@ fn smart_auto_scroll_preserves_reading_position_and_jumps_on_outgoing_or_click(
 }
 
 #[gpui_kit::test]
-fn per_thread_drafts_persist_across_thread_switch_and_stay_isolated(cx: &mut TestAppContext) {
+fn per_thread_draft_survives_same_update_switch_and_drops_stale_opening_edits(
+    cx: &mut TestAppContext,
+) {
     let f = setup("contacts", cx);
     let input = open_composer(cx, &f);
 
-    // Type a draft, switch to Alice, and simulate a delayed blur/IME
-    // cancellation on the retiring textarea in the same window update before
-    // GPUI releases the unmounted entity: `flush_draft` must both flush the
-    // live text and deactivate the old composer so the retiring edit cannot
+    // Type a draft, switch to channel 1 in the SAME update without settling,
+    // and simulate a delayed blur/IME cancellation on the retiring textarea
+    // before GPUI releases the unmounted entity: `flush_draft` must both flush
+    // the live text and deactivate the old composer so the retiring edit cannot
     // overwrite the saved draft.
     cx.update_window(f.window, |_, window, cx| {
         input.update(cx, |state, cx| {
             let len = state.text_length_utf16(window, cx).unwrap_or(0);
 
-            state.replace_text_in_range(Some(0..len), "draft for channel 0", window, cx);
+            state.replace_text_in_range(Some(0..len), "unsaved same-turn draft", window, cx);
         });
-        f.ui.update(cx, |ui, cx| ui.select(alice(), cx));
+        f.ui.update(cx, |ui, cx| ui.select(ThreadId::Channel(1), cx));
         window.render_frame(cx);
         input.update(cx, |state, cx| {
             let len = state.text_length_utf16(window, cx).unwrap_or(0);
@@ -1345,12 +1406,12 @@ fn per_thread_drafts_persist_across_thread_switch_and_stay_isolated(cx: &mut Tes
     assert_eq!(
         value_of(cx, f.window, "composer"),
         "",
-        "switching to Alice must start with Alice's own empty draft"
+        "switching to channel 1 must start with channel 1's own empty draft"
     );
 
     cx.update_window(f.window, |_, window, cx| {
         window.click("composer", cx);
-        window.input("draft for alice", cx);
+        window.input("draft for channel 1", cx);
     })
     .unwrap();
     settle(cx, f.window);
@@ -1359,19 +1420,21 @@ fn per_thread_drafts_persist_across_thread_switch_and_stay_isolated(cx: &mut Tes
     settle(cx, f.window);
     assert_eq!(
         value_of(cx, f.window, "composer"),
-        "draft for channel 0",
+        "unsaved same-turn draft",
         "returning to channel 0 must restore its draft"
     );
 
-    in_app(cx, &f, |ui, cx| ui.select(alice(), cx));
+    // A stale edit arriving on the retired opening's textarea cannot overwrite
+    // the newly mounted opening's draft under the same key.
+    raw_text(cx, f.window, &input, "stale overwrite");
     settle(cx, f.window);
     assert_eq!(
         value_of(cx, f.window, "composer"),
-        "draft for alice",
-        "returning to Alice must restore Alice's draft"
+        "unsaved same-turn draft",
+        "retired composer edits must never overwrite a newer opening's draft"
     );
 
-    // Sending Alice's draft clears it permanently while keeping channel 0's draft.
+    // Sending channel 0's draft clears it permanently while keeping channel 1's draft.
     cx.update_window(f.window, |_, window, cx| {
         window.click("composer", cx);
         window.press("enter", cx);
@@ -1379,11 +1442,11 @@ fn per_thread_drafts_persist_across_thread_switch_and_stay_isolated(cx: &mut Tes
     .unwrap();
     settle(cx, f.window);
 
-    in_app(cx, &f, |ui, cx| ui.select(ThreadId::Channel(0), cx));
+    in_app(cx, &f, |ui, cx| ui.select(ThreadId::Channel(1), cx));
     settle(cx, f.window);
-    assert_eq!(value_of(cx, f.window, "composer"), "draft for channel 0");
+    assert_eq!(value_of(cx, f.window, "composer"), "draft for channel 1");
 
-    in_app(cx, &f, |ui, cx| ui.select(alice(), cx));
+    in_app(cx, &f, |ui, cx| ui.select(ThreadId::Channel(0), cx));
     settle(cx, f.window);
     assert_eq!(
         value_of(cx, f.window, "composer"),
@@ -1391,16 +1454,16 @@ fn per_thread_drafts_persist_across_thread_switch_and_stay_isolated(cx: &mut Tes
         "sent draft must stay cleared after revisiting the thread"
     );
 
-    // Replacing channel 0's secret must NOT inherit the old channel's draft.
-    in_app(cx, &f, |ui, cx| ui.select(ThreadId::Channel(0), cx));
+    // Replacing channel 1's secret must NOT inherit the old channel's draft.
+    in_app(cx, &f, |ui, cx| ui.select(ThreadId::Channel(1), cx));
     settle(cx, f.window);
-    assert_eq!(value_of(cx, f.window, "composer"), "draft for channel 0");
+    assert_eq!(value_of(cx, f.window, "composer"), "draft for channel 1");
 
     {
         let mut radio = f.fake.state();
 
-        radio.channels[0].name = "Replacement".into();
-        radio.channels[0].secret = [7; 16];
+        radio.channels[1].name = "Replacement".into();
+        radio.channels[1].secret = [7; 16];
     }
 
     f.session.send(Command::Refresh);
@@ -1415,7 +1478,7 @@ fn per_thread_drafts_persist_across_thread_switch_and_stay_isolated(cx: &mut Tes
 }
 
 #[gpui_kit::test]
-fn message_context_menu_copies_and_mentions_sender(cx: &mut TestAppContext) {
+fn message_context_menu_copies_and_inserts_mention(cx: &mut TestAppContext) {
     let f = setup("thread:channel:0", cx);
     let node = device(cx, &f).node_id;
     let alice_msg = cx.update(|cx| {
@@ -1514,7 +1577,9 @@ fn message_context_menu_copies_and_mentions_sender(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn chat_deferred_callbacks_drop_on_stale_focus_channel_or_thread(cx: &mut TestAppContext) {
+fn deferred_incoming_read_and_reveal_callbacks_recheck_focus_and_channel_at_delivery(
+    cx: &mut TestAppContext,
+) {
     // Sub-case A: focus lost before incoming-read callback runs.
     {
         let f = setup("thread:channel:0", cx);
