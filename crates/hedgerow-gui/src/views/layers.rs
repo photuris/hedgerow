@@ -9,6 +9,9 @@ use gpui_kit::{App, FocusHandle, Window};
 /// Paint priority for the sidebar row context menu.
 pub const PRIORITY_ROW_MENU: usize = 1;
 
+/// Paint priority for the message bubble context menu.
+pub const PRIORITY_MSG_MENU: usize = 1;
+
 /// Paint priority for the import contact dialog.
 pub const PRIORITY_IMPORT: usize = 2;
 
