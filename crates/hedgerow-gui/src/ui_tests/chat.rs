@@ -8,12 +8,13 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::{
     AppContext as _, ElementId, Entity, EntityInputHandler as _, Focusable as _, InputEvent as _,
-    KeyDownEvent, KeyUpEvent, Keystroke, Role, TestAppContext,
+    KeyDownEvent, KeyUpEvent, Keystroke, ListOffset, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Role, ScrollDelta, ScrollEvent, TestAppContext,
     component::input::TextareaState,
-    px,
+    point, px,
     test::{TestQueryExt as _, TestWindowExt as _},
 };
-use hedgerow_core::model::{DeliveryStatus, Direction, NewMessage, ThreadId};
+use hedgerow_core::model::{Channel, DeliveryStatus, Direction, NewMessage, ThreadId};
 use hedgerow_core::radio::{FakeFailure, FakeRadio, FakeSent};
 use hedgerow_core::session::{Command, ConnState};
 
@@ -21,7 +22,7 @@ use super::{
     Fixture, WAIT, button, device, in_app, other_node, raw_click, raw_keys, raw_text, settle,
     setup, texts_in, value_of, wait_session,
 };
-use crate::app;
+use crate::app::{self, ChatTarget, View};
 
 /// A `sender_ts` no earlier push used, so the store never folds two messages.
 fn fresh_ts() -> u32 {
@@ -855,7 +856,8 @@ fn a_later_load_scrolls_only_when_the_newest_message_changes(cx: &mut TestAppCon
         "an unrelated reload must leave the scroll position alone: before={before_bump:?}, after={after_bump:?}"
     );
 
-    // A new incoming message changes the newest id and scrolls to the bottom.
+    // A new incoming message while scrolled up keeps the reading position steady
+    // and announces the unseen arrival on the floating jump pill.
     let newest = in_app(cx, &f, |ui, cx| {
         let id = ui
             .store
@@ -871,7 +873,38 @@ fn a_later_load_scrolls_only_when_the_newest_message_changes(cx: &mut TestAppCon
 
     settle(cx, f.window);
 
-    let (viewport, newest_visible, newest_bounds, target_after_arrival) = cx
+    let after_arrival = cx
+        .update_window(f.window, |_, window, _| {
+            window.find(("msg", target_key)).bounds()
+        })
+        .unwrap();
+    let arrival_drift = (f32::from(after_arrival.origin.y) - f32::from(before_bump.origin.y)).abs();
+
+    assert!(
+        arrival_drift < 0.5,
+        "an incoming message while scrolled up must preserve reading position: before={before_bump:?}, after={after_arrival:?}"
+    );
+    assert!(
+        cx.update_window(f.window, |_, window, _| {
+            window.find("jump-latest").visible()
+        })
+        .unwrap(),
+        "floating jump-latest pill must appear when scrolled up"
+    );
+    assert_eq!(
+        cx.update_window(f.window, |_, window, _| {
+            window.find("jump-latest").label().map(str::to_string)
+        })
+        .unwrap()
+        .as_deref(),
+        Some("1 new message ↓")
+    );
+
+    // Clicking the jump pill scrolls the newest row into view and clears the pill.
+    raw_click(cx, f.window, "jump-latest");
+    settle(cx, f.window);
+
+    let (viewport, newest_visible, newest_bounds, jump_gone) = cx
         .update_window(f.window, |_, window, _| {
             let newest_el = window.find(("msg", newest_key));
 
@@ -879,22 +912,22 @@ fn a_later_load_scrolls_only_when_the_newest_message_changes(cx: &mut TestAppCon
                 window.find("msgs").bounds(),
                 newest_el.visible(),
                 newest_el.bounds(),
-                window.find(("msg", target_key)).bounds(),
+                window.try_find("jump-latest").is_none(),
             )
         })
         .unwrap();
 
     assert!(
         newest_visible,
-        "a new message must scroll the newest row into view"
+        "clicking jump-latest must scroll the newest row into view"
     );
     assert!(
         newest_bounds.bottom() <= viewport.bottom() + px(1.),
         "the newest row must reach the bottom of the viewport: newest={newest_bounds:?}, viewport={viewport:?}"
     );
     assert!(
-        target_after_arrival.origin.y < before_bump.origin.y - px(100.),
-        "scrolling to the bottom must move the earlier middle row upward"
+        jump_gone,
+        "jump-latest pill must disappear once back at the bottom"
     );
 }
 
@@ -967,4 +1000,848 @@ fn a_queued_composer_focus_skips_a_newer_selection(cx: &mut TestAppContext) {
         );
     })
     .unwrap();
+}
+
+/// Dispatches a right click at the center of `id` on the already-drawn frame.
+fn raw_right_click(cx: &mut TestAppContext, f: &Fixture, id: impl Into<ElementId>) {
+    let id = id.into();
+
+    cx.update_window(f.window, |_, window, cx| {
+        let target = window.find(id);
+
+        assert!(
+            target.visible(),
+            "raw_right_click target {:?} is not visible",
+            target.path()
+        );
+
+        let position = target.bounds().center();
+        let modifiers = window.modifiers();
+
+        window.dispatch_event(
+            MouseMoveEvent {
+                position,
+                pressed_button: None,
+                modifiers,
+            }
+            .to_platform_input(),
+            cx,
+        );
+        window.dispatch_event(
+            MouseDownEvent {
+                button: MouseButton::Right,
+                position,
+                modifiers,
+                click_count: 1,
+                first_mouse: false,
+            }
+            .to_platform_input(),
+            cx,
+        );
+        window.dispatch_event(
+            MouseUpEvent {
+                button: MouseButton::Right,
+                position,
+                modifiers,
+                click_count: 1,
+            }
+            .to_platform_input(),
+            cx,
+        );
+    })
+    .expect("raw_right_click");
+}
+
+/// Dispatches a real vertical scroll wheel event over the `"msgs"` viewport
+/// (positive `dy` scrolls up toward older messages; negative `dy` scrolls down).
+fn scroll_msgs(cx: &mut TestAppContext, f: &Fixture, dy: f32) {
+    cx.update_window(f.window, |_, window, cx| {
+        let position = window.find("msgs").bounds().center();
+
+        window.dispatch_event(
+            ScrollEvent {
+                position,
+                delta: ScrollDelta::Pixels(point(px(0.), px(dy))),
+                ..ScrollEvent::default()
+            }
+            .to_platform_input(),
+            cx,
+        );
+    })
+    .expect("scroll_msgs");
+}
+
+#[gpui_kit::test]
+fn load_older_messages_button_appears_and_loads_older_history(cx: &mut TestAppContext) {
+    let f = setup("contacts", cx);
+    let node = device(cx, &f).node_id;
+    let oldest = in_app(cx, &f, |ui, cx| {
+        let now = app::now_secs();
+        let mut oldest = None;
+
+        for n in 0..600 {
+            let mut msg = incoming(&format!("history message {n}"));
+
+            msg.received_at = now;
+
+            let id = ui.store.insert_message(&node, &msg).unwrap().unwrap();
+
+            if oldest.is_none() {
+                oldest = Some(id);
+            }
+        }
+
+        ui.bump(cx);
+
+        oldest.unwrap()
+    });
+
+    in_app(cx, &f, |ui, cx| ui.select(ThreadId::Channel(0), cx));
+    settle(cx, f.window);
+
+    let list_state = cx.update(|cx| f.shell.read(cx).chat_list_state(cx).expect("mounted chat"));
+
+    list_state.scroll_to(ListOffset {
+        item_ix: 0,
+        offset_in_item: px(0.),
+    });
+    settle(cx, f.window);
+
+    let loaded_before = cx.update(|cx| {
+        f.shell
+            .read(cx)
+            .chat_loaded_message_ids(cx)
+            .expect("loaded ids")
+    });
+
+    assert_eq!(loaded_before.len(), 500);
+    assert!(
+        !loaded_before.contains(&oldest),
+        "initial 500-message load must not include oldest message {oldest}"
+    );
+    assert!(
+        cx.update_window(f.window, |_, window, _| {
+            window.find("load-older").visible()
+        })
+        .unwrap(),
+        "load-older button must be visible at the top of a truncated thread"
+    );
+
+    let first_loaded_before = loaded_before[0];
+    let first_loaded_key = u64::try_from(first_loaded_before).unwrap();
+
+    raw_click(cx, f.window, "load-older");
+    settle(cx, f.window);
+
+    let loaded_after = cx.update(|cx| {
+        f.shell
+            .read(cx)
+            .chat_loaded_message_ids(cx)
+            .expect("loaded ids after pagination")
+    });
+    let day_labels = cx.update(|cx| f.shell.read(cx).chat_day_labels(cx).expect("day labels"));
+
+    assert!(
+        cx.update_window(f.window, |_, window, _| {
+            window.try_find("load-older").is_none()
+        })
+        .unwrap(),
+        "load-older button must disappear once all older history is loaded"
+    );
+    assert_eq!(loaded_after.len(), 603);
+    assert!(
+        loaded_after.contains(&oldest),
+        "paginated thread must include oldest message {oldest}"
+    );
+    assert!(
+        cx.update_window(f.window, |_, window, _| {
+            window.find(("msg", first_loaded_key)).visible()
+        })
+        .unwrap(),
+        "pagination must keep the previously visible boundary message anchored instead of jumping to bottom"
+    );
+    assert_eq!(
+        day_labels.iter().filter(|l| l.as_str() == "Today").count(),
+        1,
+        "same-day separator must appear only once across the prepend boundary: {day_labels:?}"
+    );
+}
+
+#[gpui_kit::test]
+fn scrolled_up_chat_preserves_anchor_past_limit_and_on_status_update(cx: &mut TestAppContext) {
+    let f = setup("contacts", cx);
+    let node = device(cx, &f).node_id;
+    let outgoing_id = in_app(cx, &f, |ui, cx| {
+        let now = app::now_secs();
+        let day_secs = 86_400_i64;
+
+        // Insert 520 messages (> MESSAGE_LIMIT = 500), including a non-monotonic
+        // sender-clock sequence [day-2, day-1, day-2] inside the loaded window
+        // to exercise unique `ChatRowKey::Day { first_msg_id }` keys.
+        for n in 0..520 {
+            let mut msg = incoming(&format!("row {n}\n{}", "body line\n".repeat(n % 4 + 1)));
+
+            msg.received_at = now;
+
+            if n == 40 {
+                msg.sender_ts = u32::try_from(now - 2 * day_secs + 10).unwrap();
+            } else if n == 41 {
+                msg.sender_ts = u32::try_from(now - day_secs + 10).unwrap();
+            } else if n == 42 {
+                msg.sender_ts = u32::try_from(now - 2 * day_secs + 20).unwrap();
+            }
+
+            ui.store.insert_message(&node, &msg).unwrap();
+        }
+
+        let mut outgoing = NewMessage {
+            direction: Direction::Out,
+            sender: None,
+            status: DeliveryStatus::Sent,
+            ..incoming("outgoing sent message")
+        };
+
+        outgoing.received_at = now;
+
+        let out_id = ui.store.insert_message(&node, &outgoing).unwrap().unwrap();
+
+        ui.bump(cx);
+
+        out_id
+    });
+
+    in_app(cx, &f, |ui, cx| ui.select(ThreadId::Channel(0), cx));
+    settle(cx, f.window);
+
+    assert!(
+        cx.update_window(f.window, |_, window, _| {
+            window.try_find("jump-latest").is_none()
+        })
+        .unwrap(),
+        "jump-latest must be hidden when at the bottom"
+    );
+
+    // Real wheel event upward exercises `set_scroll_handler` without borrowing
+    // `list_state` re-entrantly.
+    scroll_msgs(cx, &f, 600.);
+    settle(cx, f.window);
+
+    // Jump to item 20 inside the 500-message window and record the visible
+    // anchor bubble's id and screen y coordinate.
+    let list_state = cx.update(|cx| f.shell.read(cx).chat_list_state(cx).expect("list state"));
+
+    list_state.scroll_to(ListOffset {
+        item_ix: 20,
+        offset_in_item: px(0.),
+    });
+    settle(cx, f.window);
+
+    assert!(
+        cx.update_window(f.window, |_, window, _| {
+            window.find("jump-latest").visible()
+        })
+        .unwrap(),
+        "jump-latest must appear when scrolled up"
+    );
+    assert_eq!(
+        cx.update_window(f.window, |_, window, _| {
+            window.find("jump-latest").label().map(str::to_string)
+        })
+        .unwrap()
+        .as_deref(),
+        Some("Jump to latest")
+    );
+
+    let anchor_msg_id = *rendered_msg_ids(cx, &f)
+        .first()
+        .expect("at least one rendered bubble around item 20");
+    let anchor_key = u64::try_from(anchor_msg_id).unwrap();
+    let anchor_bounds_before = cx
+        .update_window(f.window, |_, window, _| {
+            window.find(("msg", anchor_key)).bounds()
+        })
+        .unwrap();
+
+    // In-place delivery status update (`Sent` -> `Delivered`) must NOT jump or
+    // reset the scroll anchor.
+    in_app(cx, &f, |ui, cx| {
+        ui.store
+            .set_status(outgoing_id, DeliveryStatus::Delivered, None)
+            .unwrap();
+        ui.bump(cx);
+    });
+    settle(cx, f.window);
+
+    let anchor_after_status = cx
+        .update_window(f.window, |_, window, _| {
+            window.find(("msg", anchor_key)).bounds()
+        })
+        .unwrap();
+    let status_drift =
+        (f32::from(anchor_after_status.origin.y) - f32::from(anchor_bounds_before.origin.y)).abs();
+
+    assert!(
+        status_drift < 0.5,
+        "delivery status update while scrolled up must preserve scroll anchor: before={anchor_bounds_before:?}, after={anchor_after_status:?}"
+    );
+
+    // Incoming message while > 500 messages exist evicts the oldest loaded row
+    // from the 500-message window; anchor must STILL stay on the same message
+    // and jump-latest must announce "1 new message ↓".
+    let newest_id = in_app(cx, &f, |ui, cx| {
+        let id = ui
+            .store
+            .insert_message(&node, &incoming("arrival past limit"))
+            .unwrap()
+            .unwrap();
+
+        ui.bump(cx);
+
+        id
+    });
+    let newest_key = u64::try_from(newest_id).unwrap();
+
+    settle(cx, f.window);
+
+    let anchor_after_eviction = cx
+        .update_window(f.window, |_, window, _| {
+            window.find(("msg", anchor_key)).bounds()
+        })
+        .unwrap();
+    let eviction_drift = (f32::from(anchor_after_eviction.origin.y)
+        - f32::from(anchor_bounds_before.origin.y))
+    .abs();
+
+    assert!(
+        eviction_drift < 0.5,
+        "incoming message past MESSAGE_LIMIT while scrolled up must preserve anchor: before={anchor_bounds_before:?}, after={anchor_after_eviction:?}"
+    );
+    assert_eq!(
+        cx.update_window(f.window, |_, window, _| {
+            window.find("jump-latest").label().map(str::to_string)
+        })
+        .unwrap()
+        .as_deref(),
+        Some("1 new message ↓")
+    );
+
+    // Clicking jump-latest jumps to the bottom and hides the pill.
+    raw_click(cx, f.window, "jump-latest");
+    settle(cx, f.window);
+
+    assert!(
+        cx.update_window(f.window, |_, window, _| {
+            window.find(("msg", newest_key)).visible() && window.try_find("jump-latest").is_none()
+        })
+        .unwrap(),
+        "clicking jump-latest must reveal the newest message and hide the pill"
+    );
+
+    // Scroll up again and send an outgoing message: must always scroll to bottom.
+    scroll_msgs(cx, &f, 600.);
+    settle(cx, f.window);
+    assert!(
+        cx.update_window(f.window, |_, window, _| {
+            window.find("jump-latest").visible()
+        })
+        .unwrap()
+    );
+
+    cx.update_window(f.window, |_, window, cx| {
+        window.click("composer", cx);
+        window.input("my outgoing reply", cx);
+        window.press("enter", cx);
+    })
+    .unwrap();
+    settle(cx, f.window);
+
+    let last_id = cx.update(|cx| {
+        *f.shell
+            .read(cx)
+            .chat_loaded_message_ids(cx)
+            .unwrap()
+            .last()
+            .unwrap()
+    });
+    let last_key = u64::try_from(last_id).unwrap();
+
+    assert!(
+        cx.update_window(f.window, |_, window, _| {
+            window.find(("msg", last_key)).visible() && window.try_find("jump-latest").is_none()
+        })
+        .unwrap(),
+        "sending an outgoing message while scrolled up must jump to the bottom and clear jump-latest"
+    );
+}
+
+#[gpui_kit::test]
+fn per_thread_draft_survives_same_update_switch_and_drops_stale_opening_edits(
+    cx: &mut TestAppContext,
+) {
+    let f = setup("contacts", cx);
+    let input = open_composer(cx, &f);
+    // Keep a strong handle to the retiring Composer across unmount and reopen
+    // so its input subscriptions stay alive and must rely on `self.active == false`
+    // to reject delayed edits.
+    let retired_composer = cx.update(|cx| {
+        f.shell
+            .read(cx)
+            .chat_composer(cx)
+            .expect("mounted composer")
+    });
+    let ch0_key = cx.update(|cx| {
+        let ui = f.ui.read(cx);
+
+        ChatTarget::of(&ui.store, ui.node.clone(), ThreadId::Channel(0)).key()
+    });
+
+    // Type a draft, switch to channel 1 in the SAME update without settling,
+    // and simulate a delayed blur/IME cancellation on the retiring textarea
+    // before GPUI releases the unmounted entity: `flush_draft` must both flush
+    // the live text and deactivate the old composer so the retiring edit cannot
+    // overwrite the saved draft.
+    cx.update_window(f.window, |_, window, cx| {
+        input.update(cx, |state, cx| {
+            let len = state.text_length_utf16(window, cx).unwrap_or(0);
+
+            state.replace_text_in_range(Some(0..len), "unsaved same-turn draft", window, cx);
+        });
+        f.ui.update(cx, |ui, cx| ui.select(ThreadId::Channel(1), cx));
+        window.render_frame(cx);
+        input.update(cx, |state, cx| {
+            let len = state.text_length_utf16(window, cx).unwrap_or(0);
+
+            state.replace_text_in_range(Some(0..len), "", window, cx);
+        });
+    })
+    .unwrap();
+    settle(cx, f.window);
+
+    assert_eq!(
+        value_of(cx, f.window, "composer"),
+        "",
+        "switching to channel 1 must start with channel 1's own empty draft"
+    );
+
+    cx.update_window(f.window, |_, window, cx| {
+        window.click("composer", cx);
+        window.input("draft for channel 1", cx);
+    })
+    .unwrap();
+    settle(cx, f.window);
+
+    in_app(cx, &f, |ui, cx| ui.select(ThreadId::Channel(0), cx));
+    settle(cx, f.window);
+    assert_eq!(
+        value_of(cx, f.window, "composer"),
+        "unsaved same-turn draft",
+        "returning to channel 0 must restore its draft"
+    );
+
+    // A stale edit arriving on the retired opening's textarea (while the
+    // retired Composer is still alive) cannot overwrite either the reopened
+    // textarea OR the saved `Ui::draft()` under the same key.
+    raw_text(cx, f.window, &input, "stale overwrite");
+    settle(cx, f.window);
+    assert_eq!(
+        value_of(cx, f.window, "composer"),
+        "unsaved same-turn draft",
+        "retired composer edits must never overwrite a newer opening's textarea"
+    );
+    assert_eq!(
+        cx.update(|cx| f.ui.read(cx).draft(&ch0_key)),
+        "unsaved same-turn draft",
+        "retired composer edits must never corrupt the saved Ui::draft()"
+    );
+    drop(retired_composer);
+
+    // Sending channel 0's draft clears it permanently while keeping channel 1's draft.
+    cx.update_window(f.window, |_, window, cx| {
+        window.click("composer", cx);
+        window.press("enter", cx);
+    })
+    .unwrap();
+    settle(cx, f.window);
+
+    in_app(cx, &f, |ui, cx| ui.select(ThreadId::Channel(1), cx));
+    settle(cx, f.window);
+    assert_eq!(value_of(cx, f.window, "composer"), "draft for channel 1");
+
+    in_app(cx, &f, |ui, cx| ui.select(ThreadId::Channel(0), cx));
+    settle(cx, f.window);
+    assert_eq!(
+        value_of(cx, f.window, "composer"),
+        "",
+        "sent draft must stay cleared after revisiting the thread"
+    );
+
+    // Replacing channel 1's secret must NOT inherit the old channel's draft.
+    in_app(cx, &f, |ui, cx| ui.select(ThreadId::Channel(1), cx));
+    settle(cx, f.window);
+    assert_eq!(value_of(cx, f.window, "composer"), "draft for channel 1");
+
+    {
+        let mut radio = f.fake.state();
+
+        radio.channels[1].name = "Replacement".into();
+        radio.channels[1].secret = [7; 16];
+    }
+
+    f.session.send(Command::Refresh);
+    settle(cx, f.window);
+
+    assert_eq!(chat_title(cx, &f), "Replacement");
+    assert_eq!(
+        value_of(cx, f.window, "composer"),
+        "",
+        "a replacement channel in the same slot must not inherit the old channel's draft"
+    );
+}
+
+#[gpui_kit::test]
+fn message_context_menu_copies_and_inserts_mention(cx: &mut TestAppContext) {
+    let f = setup("thread:channel:0", cx);
+    let node = device(cx, &f).node_id;
+    let alice_msg = cx.update(|cx| {
+        f.ui.read(cx)
+            .store
+            .messages(&node, &ThreadId::Channel(0), 100)
+            .unwrap()
+            .into_iter()
+            .find(|m| m.direction == Direction::In && m.sender.as_deref() == Some("Alice"))
+            .expect("demo channel 0 has an incoming message from Alice")
+    });
+    let alice_key = u64::try_from(alice_msg.id).unwrap();
+
+    raw_right_click(cx, &f, ("msg", alice_key));
+    settle(cx, f.window);
+
+    assert!(
+        cx.update_window(f.window, |_, window, _| {
+            window.find("msg-menu").visible()
+                && window.find("msg-copy").visible()
+                && window.find("msg-mention").visible()
+                && window.try_find("msg-retry").is_none()
+        })
+        .unwrap(),
+        "incoming channel message menu must show Copy and Mention without Retry"
+    );
+    assert_eq!(
+        texts_in(cx, f.window, "msg-mention"),
+        vec!["Mention @Alice".to_string()]
+    );
+
+    raw_click(cx, f.window, "msg-copy");
+    settle(cx, f.window);
+
+    let copied = cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text()));
+
+    assert_eq!(copied.as_deref(), Some(alice_msg.text.as_str()));
+    assert!(
+        cx.update_window(f.window, |_, window, _| {
+            window.try_find("msg-menu").is_none()
+        })
+        .unwrap(),
+        "clicking Copy message must close msg-menu"
+    );
+
+    // Re-open menu and click Mention @Alice.
+    raw_right_click(cx, &f, ("msg", alice_key));
+    settle(cx, f.window);
+    raw_click(cx, f.window, "msg-mention");
+    settle(cx, f.window);
+
+    assert_eq!(value_of(cx, f.window, "composer"), "@[Alice] ");
+    assert!(
+        cx.update_window(f.window, |_, window, _| {
+            window.try_find("msg-menu").is_none()
+        })
+        .unwrap(),
+        "clicking Mention must close msg-menu"
+    );
+
+    // Direct messages show Copy message without Mention, even when the stored
+    // DM row carries a non-empty `sender` name.
+    let named_dm_id = in_app(cx, &f, |ui, cx| {
+        let dm = NewMessage {
+            thread: alice(),
+            direction: Direction::In,
+            sender: Some("Alice".into()),
+            text: "direct message with explicit sender".into(),
+            sender_ts: fresh_ts(),
+            received_at: app::now_secs(),
+            path_len: None,
+            snr: None,
+            status: DeliveryStatus::Received,
+        };
+        let id = ui.store.insert_message(&node, &dm).unwrap().unwrap();
+
+        ui.select(alice(), cx);
+        ui.bump(cx);
+
+        id
+    });
+    let dm_key = u64::try_from(named_dm_id).unwrap();
+
+    settle(cx, f.window);
+
+    raw_right_click(cx, &f, ("msg", dm_key));
+    settle(cx, f.window);
+
+    assert!(
+        cx.update_window(f.window, |_, window, _| {
+            window.find("msg-menu").visible()
+                && window.find("msg-copy").visible()
+                && window.try_find("msg-mention").is_none()
+        })
+        .unwrap(),
+        "direct message context menu must omit Mention"
+    );
+
+    // Escape closes the context menu cleanly.
+    cx.update_window(f.window, |_, window, cx| {
+        window.press("escape", cx);
+    })
+    .unwrap();
+    settle(cx, f.window);
+    assert!(
+        cx.update_window(f.window, |_, window, _| {
+            window.try_find("msg-menu").is_none()
+        })
+        .unwrap(),
+        "Escape must close msg-menu"
+    );
+}
+
+#[gpui_kit::test]
+fn deferred_incoming_read_and_reveal_callbacks_recheck_focus_and_channel_at_delivery(
+    cx: &mut TestAppContext,
+) {
+    // Sub-case A: focus lost before incoming-read callback runs.
+    {
+        let f = setup("thread:channel:0", cx);
+        let node = device(cx, &f).node_id;
+
+        assert_eq!(channel_unread(cx, &f), 0);
+
+        in_app(cx, &f, |ui, cx| {
+            ui.store
+                .insert_message(&node, &incoming("arrived right before blur"))
+                .unwrap();
+            ui.bump(cx);
+        });
+        cx.update_window(f.window, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+
+        // Blur BEFORE pumping the queued next-frame callback.
+        app::set_test_focus(false);
+        settle(cx, f.window);
+
+        assert_eq!(
+            channel_unread(cx, &f),
+            1,
+            "losing focus before deferred incoming-read callback must leave channel unread"
+        );
+        app::set_test_focus(true);
+    }
+
+    // Sub-case B: channel slot replaced before incoming-read callback runs.
+    {
+        let f = setup("thread:channel:0", cx);
+        let node = device(cx, &f).node_id;
+
+        assert_eq!(channel_unread(cx, &f), 0);
+
+        in_app(cx, &f, |ui, cx| {
+            ui.store
+                .insert_message(&node, &incoming("arrived before slot swap"))
+                .unwrap();
+            ui.bump(cx);
+        });
+        cx.update_window(f.window, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+
+        // Replace channel 0's secret in SQLite and insert an unread message on
+        // the replacement BEFORE pumping the queued incoming-read callback.
+        in_app(cx, &f, |ui, _| {
+            let mut channels = ui.store.channels(&node).unwrap();
+
+            channels[0] = Channel {
+                idx: 0,
+                name: "Swapped".into(),
+                secret: [9; 16],
+            };
+            ui.store.replace_channels(&node, &channels).unwrap();
+            ui.store
+                .insert_message(&node, &incoming("unread on replacement channel"))
+                .unwrap();
+        });
+        settle(cx, f.window);
+
+        assert_eq!(
+            channel_unread(cx, &f),
+            1,
+            "replacing channel 0 before deferred incoming-read callback must leave replacement unread"
+        );
+    }
+
+    // Sub-case C: reveal-center callback fires after switching away to Contacts
+    // while a strong handle keeps the retired Chat entity alive so
+    // `weak.upgrade()` succeeds and the delivery guard (`still_valid`) itself
+    // must reject the stale view.
+    {
+        let f = setup("contacts", cx);
+        let node = device(cx, &f).node_id;
+        let reveal_id = in_app(cx, &f, |ui, cx| {
+            let mut target = None;
+
+            for n in 0..40 {
+                let text = if n == 20 {
+                    "stale reveal target".to_string()
+                } else {
+                    format!("row {n}\n{}", "variable height\n".repeat(n % 4 + 1))
+                };
+                let id = ui
+                    .store
+                    .insert_message(&node, &incoming(&text))
+                    .unwrap()
+                    .unwrap();
+
+                if n == 20 {
+                    target = Some(id);
+                }
+            }
+
+            ui.bump(cx);
+
+            target.unwrap()
+        });
+
+        settle(cx, f.window);
+        in_app(cx, &f, |ui, cx| {
+            let target = ChatTarget::of(&ui.store, ui.node.clone(), ThreadId::Channel(0));
+
+            ui.open_message(&target, reveal_id, cx);
+        });
+        cx.update_window(f.window, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+
+        let (retained_chat, dropped, scroll_before) = cx.update(|cx| {
+            let shell = f.shell.read(cx);
+            let chat = shell
+                .chat_entity()
+                .expect("chat must be mounted after open_message");
+            let dropped = shell
+                .chat_reveal_center_dropped(cx)
+                .expect("mounted chat reveal_center_dropped");
+            let scroll_before = chat.read(cx).list_state().logical_scroll_top();
+
+            (chat, dropped, scroll_before)
+        });
+
+        // Switch away to Contacts BEFORE pumping the queued reveal-center
+        // callback while holding `retained_chat` alive.
+        in_app(cx, &f, |ui, cx| {
+            ui.view = View::Contacts;
+            cx.notify();
+        });
+        settle(cx, f.window);
+
+        let scroll_after = cx.update(|cx| retained_chat.read(cx).list_state().logical_scroll_top());
+
+        assert_eq!(cx.update(|cx| f.ui.read(cx).view.clone()), View::Contacts);
+        assert!(
+            dropped.get() >= 1,
+            "stale reveal-center callback must drop cleanly and increment reveal_center_dropped"
+        );
+        assert_eq!(
+            scroll_after, scroll_before,
+            "dropped reveal-center callback must not mutate the retired chat's scroll offset"
+        );
+        drop(retained_chat);
+    }
+
+    // Sub-case D: reveal-center callback fires after channel 0's secret is
+    // replaced in SQLite while `ui.view` stays on channel 0 and Chat stays
+    // alive, exercising the live `ChatTarget::of` delivery guard independently.
+    {
+        let f = setup("contacts", cx);
+        let node = device(cx, &f).node_id;
+        let reveal_id = in_app(cx, &f, |ui, cx| {
+            let mut target = None;
+
+            for n in 0..40 {
+                let text = if n == 20 {
+                    "channel swap reveal target".to_string()
+                } else {
+                    format!("row {n}\n{}", "variable height\n".repeat(n % 4 + 1))
+                };
+                let id = ui
+                    .store
+                    .insert_message(&node, &incoming(&text))
+                    .unwrap()
+                    .unwrap();
+
+                if n == 20 {
+                    target = Some(id);
+                }
+            }
+
+            ui.bump(cx);
+
+            target.unwrap()
+        });
+
+        settle(cx, f.window);
+        in_app(cx, &f, |ui, cx| {
+            let target = ChatTarget::of(&ui.store, ui.node.clone(), ThreadId::Channel(0));
+
+            ui.open_message(&target, reveal_id, cx);
+        });
+        cx.update_window(f.window, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+
+        let (retained_chat, dropped, scroll_before) = cx.update(|cx| {
+            let shell = f.shell.read(cx);
+            let chat = shell
+                .chat_entity()
+                .expect("chat must be mounted after open_message");
+            let dropped = shell
+                .chat_reveal_center_dropped(cx)
+                .expect("mounted chat reveal_center_dropped");
+            let scroll_before = chat.read(cx).list_state().logical_scroll_top();
+
+            (chat, dropped, scroll_before)
+        });
+
+        // Replace channel 0's secret in SQLite without changing `ui.view` or
+        // unmounting Chat BEFORE pumping the queued reveal-center callback.
+        in_app(cx, &f, |ui, _| {
+            let mut channels = ui.store.channels(&node).unwrap();
+
+            channels[0] = Channel {
+                idx: 0,
+                name: "Swapped reveal".into(),
+                secret: [11; 16],
+            };
+            ui.store.replace_channels(&node, &channels).unwrap();
+        });
+        cx.update_window(f.window, |_, window, cx| {
+            window.simulate_next_frame(cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+
+        let scroll_after = cx.update(|cx| retained_chat.read(cx).list_state().logical_scroll_top());
+
+        assert!(
+            dropped.get() >= 1,
+            "reveal-center callback must drop when live channel secret changed before delivery"
+        );
+        assert_eq!(
+            scroll_after, scroll_before,
+            "dropped reveal-center callback must not scroll after channel replacement"
+        );
+        drop(retained_chat);
+    }
 }

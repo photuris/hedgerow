@@ -2,6 +2,7 @@
 //! configuration shared with `main`.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -478,6 +479,8 @@ pub struct Ui {
     before_settings: Option<View>,
     /// Revision-keyed cache for render-time store reads.
     cache: RefCell<StoreCache>,
+    /// Per-thread composer drafts keyed by [`ChatTarget::key`].
+    drafts: HashMap<String, String>,
     /// Instance-scoped one-shot gate for deterministic async search tests.
     #[cfg(test)]
     search_gate: RefCell<Option<TestSearchGate>>,
@@ -538,6 +541,7 @@ impl Ui {
             before_search: None,
             before_settings: None,
             cache: RefCell::new(StoreCache::default()),
+            drafts: HashMap::new(),
             #[cfg(test)]
             search_gate: RefCell::new(None),
             updates_task: None,
@@ -653,6 +657,26 @@ impl Ui {
     /// current `(node, revision)`.
     pub(crate) fn cached_chat_target(&self, thread: ThreadId) -> ChatTarget {
         ChatTarget::in_channels(&self.cached_channels(), self.node.clone(), thread)
+    }
+
+    /// Returns the saved composer draft for `key`, or an empty string if none.
+    pub(crate) fn draft(&self, key: &str) -> String {
+        self.drafts.get(key).cloned().unwrap_or_default()
+    }
+
+    /// Saves `text` as the composer draft for `key`, removing the entry when
+    /// empty. Does not notify observers so typing never triggers shell renders.
+    pub(crate) fn set_draft(&mut self, key: String, text: String) {
+        if text.is_empty() {
+            self.drafts.remove(&key);
+        } else {
+            self.drafts.insert(key, text);
+        }
+    }
+
+    /// Removes any saved composer draft for `key`.
+    pub(crate) fn clear_draft(&mut self, key: &str) {
+        self.drafts.remove(key);
     }
 
     /// Number of times the core [`StoreCache`] snapshot has refreshed from
@@ -1199,7 +1223,16 @@ impl Shell {
         });
         let chat = Self::chat_target(&ui, cx).map(|target| {
             let key = target.key();
-            let view = cx.new(|cx| Chat::new(ui.clone(), layers.clone(), target, window, cx));
+            let view = cx.new(|cx| {
+                Chat::new(
+                    ui.clone(),
+                    layers.clone(),
+                    focus_handle.clone(),
+                    target,
+                    window,
+                    cx,
+                )
+            });
 
             (key, view)
         });
@@ -1436,15 +1469,35 @@ impl Shell {
     /// replaced channel slots.
     fn sync_chat(&mut self, window: &mut Window, cx: &mut Context<Shell>) {
         let Some(target) = Self::chat_target(&self.ui, cx) else {
-            self.chat = None;
+            if let Some((_, old_chat)) = self.chat.take() {
+                old_chat.update(cx, |chat, cx| {
+                    chat.flush_draft(cx);
+                    chat.clear_layers();
+                });
+            }
 
             return;
         };
         let key = target.key();
 
         if self.chat.as_ref().map(|(k, _)| k.as_str()) != Some(key.as_str()) {
-            let chat =
-                cx.new(|cx| Chat::new(self.ui.clone(), self.layers.clone(), target, window, cx));
+            if let Some((_, old_chat)) = self.chat.take() {
+                old_chat.update(cx, |chat, cx| {
+                    chat.flush_draft(cx);
+                    chat.clear_layers();
+                });
+            }
+
+            let chat = cx.new(|cx| {
+                Chat::new(
+                    self.ui.clone(),
+                    self.layers.clone(),
+                    self.focus_handle.clone(),
+                    target,
+                    window,
+                    cx,
+                )
+            });
 
             self.chat = Some((key, chat));
         }
@@ -1523,6 +1576,64 @@ impl Shell {
         self.chat
             .as_ref()
             .map(|(_, chat)| chat.read(cx).composer_input(cx))
+    }
+
+    /// Returns the mounted chat view's [`gpui_kit::ListState`] when a thread is
+    /// open.
+    #[cfg(test)]
+    pub(crate) fn chat_list_state(&self, cx: &gpui_kit::App) -> Option<gpui_kit::ListState> {
+        self.chat
+            .as_ref()
+            .map(|(_, chat)| chat.read(cx).list_state())
+    }
+
+    /// Returns the ids of all messages currently loaded into the mounted chat
+    /// view.
+    #[cfg(test)]
+    pub(crate) fn chat_loaded_message_ids(&self, cx: &gpui_kit::App) -> Option<Vec<i64>> {
+        self.chat
+            .as_ref()
+            .map(|(_, chat)| chat.read(cx).loaded_message_ids())
+    }
+
+    /// Returns the day separator labels currently present in the mounted chat
+    /// view's row list.
+    #[cfg(test)]
+    pub(crate) fn chat_day_labels(&self, cx: &gpui_kit::App) -> Option<Vec<String>> {
+        self.chat
+            .as_ref()
+            .map(|(_, chat)| chat.read(cx).day_labels())
+    }
+
+    /// Returns a handle to the mounted chat view's dropped reveal-center
+    /// callback counter for deterministic stale-callback tests.
+    #[cfg(test)]
+    pub(crate) fn chat_reveal_center_dropped(
+        &self,
+        cx: &gpui_kit::App,
+    ) -> Option<std::rc::Rc<std::cell::Cell<u64>>> {
+        self.chat
+            .as_ref()
+            .map(|(_, chat)| chat.read(cx).reveal_center_dropped())
+    }
+
+    /// Returns a strong handle to the mounted [`Chat`] entity when a thread is
+    /// open, for tests verifying delivery-time guards while the entity is alive.
+    #[cfg(test)]
+    pub(crate) fn chat_entity(&self) -> Option<Entity<Chat>> {
+        self.chat.as_ref().map(|(_, chat)| chat.clone())
+    }
+
+    /// Returns a strong handle to the mounted chat's [`crate::views::composer::Composer`]
+    /// entity when a thread is open.
+    #[cfg(test)]
+    pub(crate) fn chat_composer(
+        &self,
+        cx: &gpui_kit::App,
+    ) -> Option<Entity<crate::views::composer::Composer>> {
+        self.chat
+            .as_ref()
+            .map(|(_, chat)| chat.read(cx).composer_entity())
     }
 }
 

@@ -115,6 +115,11 @@ pub struct Composer {
     ui: Entity<Ui>,
     /// Thread, node, and channel secret this composer sends to.
     target: Target,
+    /// Per-thread draft key (`ChatTarget::key`) into [`Ui`]'s draft map.
+    draft_key: String,
+    /// Whether this composer is still mounted; retired on unmount so delayed
+    /// change notifications never overwrite a newer composer's draft.
+    active: bool,
     /// Multi-line kit textarea state owning the draft text.
     input: Entity<TextareaState>,
     /// Sync handle keeping programmatic clears from echoing back as edits.
@@ -128,9 +133,9 @@ pub struct Composer {
 }
 
 impl Composer {
-    /// Creates a fresh composer bound to `target` and focuses its textarea on
-    /// mount unless an input layer is above it or the active chat target has
-    /// changed.
+    /// Creates a fresh composer bound to `target`, seeds it from any saved
+    /// per-thread draft, and focuses its textarea on mount unless an input
+    /// layer is above it or the active chat target has changed.
     pub fn new(
         ui: Entity<Ui>,
         layers: LayerStack,
@@ -138,6 +143,8 @@ impl Composer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Composer {
+        let draft_key = target.key();
+        let initial_draft = ui.read(cx).draft(&draft_key);
         let connected = connected_device(ui.read(cx)).is_some();
         let placeholder = if connected {
             "Message"
@@ -154,6 +161,7 @@ impl Composer {
                 .soft_wrap(true)
                 .submit_on_enter(true)
                 .placeholder(placeholder)
+                .default_value(initial_draft.clone())
         });
         let mounted = input.downgrade();
         let focus_ui = ui.clone();
@@ -182,7 +190,13 @@ impl Composer {
             cx,
             |_, _| Ownership::Current,
             |this, value, _, cx| {
-                this.text = value;
+                if !this.active {
+                    return;
+                }
+
+                this.text = value.clone();
+                this.ui
+                    .update(cx, |ui, _| ui.set_draft(this.draft_key.clone(), value));
                 cx.notify();
             },
         );
@@ -241,17 +255,69 @@ impl Composer {
                 node: target.node,
                 secret: target.secret,
             },
+            draft_key,
+            active: true,
             input,
             input_sync,
-            text: String::new(),
+            text: initial_draft,
             last_connected: connected,
             _subscriptions: subscriptions,
         }
     }
 
+    /// Flushes the textarea's live value into [`Ui`]'s per-thread draft map
+    /// and retires this composer so any delayed change notifications are
+    /// ignored.
+    pub(crate) fn flush_and_deactivate(&mut self, cx: &mut Context<Self>) {
+        if !self.active {
+            return;
+        }
+
+        let live = self.input.read(cx).value().to_string();
+
+        self.text = live.clone();
+        self.ui
+            .update(cx, |ui, _| ui.set_draft(self.draft_key.clone(), live));
+        self.active = false;
+    }
+
+    /// Appends `@[<sender>] ` to the live draft (inserting a leading space when
+    /// needed), updates the saved draft, and focuses the composer textarea.
+    pub(crate) fn insert_mention(
+        &mut self,
+        sender: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let sender = sender.trim();
+
+        if sender.is_empty() || !self.active {
+            return;
+        }
+
+        let mut next = self.input.read(cx).value().to_string();
+
+        if !next.is_empty() && !next.chars().last().is_some_and(char::is_whitespace) {
+            next.push(' ');
+        }
+
+        next.push_str(&format!("@[{sender}] "));
+        self.input_sync
+            .set_textarea_value(&self.input, next.clone(), window, cx);
+        self.text = next.clone();
+        self.ui
+            .update(cx, |ui, _| ui.set_draft(self.draft_key.clone(), next));
+        self.input.update(cx, |state, cx| state.focus(window, cx));
+        cx.notify();
+    }
+
     /// Sends the current draft through [`send_current`] and clears the local
-    /// counter mirror when the send is accepted.
+    /// counter mirror and saved draft when the send is accepted.
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.active {
+            return;
+        }
+
         if send_current(
             &self.ui,
             &self.target,
@@ -261,6 +327,7 @@ impl Composer {
             cx,
         ) {
             self.text.clear();
+            self.ui.update(cx, |ui, _| ui.clear_draft(&self.draft_key));
             cx.notify();
         }
     }
@@ -341,14 +408,26 @@ impl Render for Composer {
             )
             .child(
                 div()
-                    .id("composer-counter")
-                    .test_support()
                     .flex()
-                    .justify_end()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
                     .text_size(views::TEXT_CAPTION)
-                    .text_color(if over { danger } else { muted })
-                    .when(over, |d| d.font_weight(FontWeight::SEMIBOLD))
-                    .child(views::text(format!("{used}/{max}"))),
+                    .child(
+                        div()
+                            .text_color(muted)
+                            .truncate()
+                            .child(views::text("Enter to send · Shift+Enter for newline")),
+                    )
+                    .child(
+                        div()
+                            .id("composer-counter")
+                            .test_support()
+                            .flex_none()
+                            .text_color(if over { danger } else { muted })
+                            .when(over, |d| d.font_weight(FontWeight::SEMIBOLD))
+                            .child(views::text(format!("{used}/{max}"))),
+                    ),
             )
     }
 }
