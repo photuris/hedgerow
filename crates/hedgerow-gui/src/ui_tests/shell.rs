@@ -1806,4 +1806,62 @@ fn search_clears_retained_hits_on_node_switch_and_channel_replacement(cx: &mut T
         assert!(results(cx, &f).is_empty());
         assert!(main_text(cx, f.window).contains("No messages match"));
     }
+
+    // Gated silent-channel-replacement before delivery: pause a channel search
+    // after search_snapshot captures its hit, replace slot 0's secret in SQLite
+    // without bump(), release delivery, and click the delivered hit. Because
+    // hit.target.secret came atomically from search_snapshot (not a separate
+    // post-search channels() read), open_message must refuse it.
+    {
+        let lantern_id = in_app(cx, &f, |ui, cx| {
+            let id = ui
+                .store
+                .insert_message(&node_a, &incoming("lantern signal"))
+                .unwrap()
+                .unwrap();
+
+            ui.toast = None;
+            ui.bump(cx);
+
+            id
+        });
+
+        settle(cx, f.window);
+
+        let gate = cx.update(|cx| f.ui.read(cx).arm_search_gate());
+
+        in_app(cx, &f, |ui, cx| ui.set_search("lantern".into(), cx));
+        pump_frame(cx);
+        gate.wait_captured();
+
+        cx.update(|cx| {
+            let store = &f.ui.read(cx).store;
+            let mut channels = store.channels(&node_a).unwrap();
+
+            channels[0].secret = [0xDD; 16];
+            store.replace_channels(&node_a, &channels).unwrap();
+        });
+
+        gate.release();
+        settle(cx, f.window);
+
+        let row_id = ("search-hit-row", u64::try_from(lantern_id).unwrap());
+
+        assert!(
+            cx.update_window(f.window, |_, window, _| window.try_find(row_id).is_some())
+                .unwrap(),
+            "delivered pre-replacement hit must be rendered before click"
+        );
+        raw_click(cx, f.window, row_id);
+        settle(cx, f.window);
+
+        assert!(
+            matches!(cx.update(|cx| f.ui.read(cx).view.clone()), View::Search(_)),
+            "old snapshot must not be adopted into replacement channel at delivery"
+        );
+        assert_eq!(
+            cx.update(|cx| f.ui.read(cx).toast.clone()).as_deref(),
+            Some("The radio changed; action cancelled")
+        );
+    }
 }
