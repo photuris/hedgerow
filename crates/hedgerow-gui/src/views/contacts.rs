@@ -1,12 +1,15 @@
 //! The contact list: search, kind filter, per-contact actions, and the
 //! import and export dialogs.
 
+use std::cmp::Reverse;
+use std::ops::Range;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, FocusHandle, FontWeight,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, RenderOnce, ScrollHandle,
-    StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _, Window,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, RenderOnce, Styled as _,
+    Subscription, TestSupportExt as _, UniformListScrollHandle, Window,
     component::{
         ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _,
         button::{Button, ButtonVariants as _},
@@ -20,14 +23,104 @@ use gpui_kit::{
 use hedgerow_core::model::{Contact, ContactKind, ThreadId};
 use hedgerow_core::session::{Command, Guard};
 
-use crate::app::{Ui, connected_node};
+use crate::app::{Close, Ui, connected_node};
 use crate::format;
 use crate::views::{
     self,
     confirm::{ConfirmProps, Pending},
-    input::Ownership,
+    input::{Ownership, ValueSync},
     layers::{LayerStack, PRIORITY_EXPORT, PRIORITY_IMPORT, PRIORITY_REMOVE_CONTACT},
 };
+
+/// Upper bound at which `meshcore-rs` 0.2.0 saturates `max_contacts`.
+///
+/// Values `>= MAX_CONTACTS_SATURATED` are lower bounds (`≥255`), not exact
+/// table capacities, so capacity warnings stay hidden for them.
+pub(crate) const MAX_CONTACTS_SATURATED: u32 = 255;
+
+/// Warning threshold reached by the radio's contact table when its exact
+/// capacity is known.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CapacityStatus {
+    /// At least 90% of the radio's exact contact slots are occupied.
+    NearFull,
+    /// All of the radio's exact contact slots are occupied.
+    Full,
+}
+
+/// Evaluates contact-table capacity for `count` stored contacts against the
+/// radio's reported `max` capacity.
+///
+/// Returns `None` when `max` is unknown, zero, or saturated
+/// (`>= MAX_CONTACTS_SATURATED`).
+pub(crate) fn capacity_status(count: usize, max: Option<u32>) -> Option<CapacityStatus> {
+    let max = max?;
+
+    if max == 0 || max >= MAX_CONTACTS_SATURATED {
+        return None;
+    }
+
+    let max = max as usize;
+
+    if count >= max {
+        Some(CapacityStatus::Full)
+    } else if count.saturating_mul(10) >= max.saturating_mul(9) {
+        Some(CapacityStatus::NearFull)
+    } else {
+        None
+    }
+}
+
+/// Sortable columns of the contacts table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SortColumn {
+    /// Contact role label (`Chat`, `Repeater`, `Room`, `Sensor`, `Other`).
+    Kind,
+    /// Contact display name (case-insensitive).
+    Name,
+    /// Route hop count (`Direct`, `1 hop`, …, `Flood`).
+    Path,
+    /// Last advert timestamp (`0` / never heard first in ascending order).
+    Heard,
+}
+
+/// Sort direction for the active contacts column.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SortDir {
+    /// Smallest / earliest / A-to-Z first.
+    Asc,
+    /// Largest / newest / Z-to-A first.
+    Desc,
+}
+
+impl SortDir {
+    /// Returns the opposite direction.
+    fn flip(self) -> Self {
+        match self {
+            SortDir::Asc => SortDir::Desc,
+            SortDir::Desc => SortDir::Asc,
+        }
+    }
+
+    /// Suffix arrow shown on the active column header.
+    fn arrow(self) -> &'static str {
+        match self {
+            SortDir::Asc => " ↑",
+            SortDir::Desc => " ↓",
+        }
+    }
+}
+
+/// Cache key for filtered, sorted contacts and kind counts:
+/// `(node, revision, query, kind, sort_col, sort_dir)`.
+type ContactsCacheKey = (
+    Option<String>,
+    u64,
+    String,
+    Option<ContactKind>,
+    SortColumn,
+    SortDir,
+);
 
 /// The filter chips, in display order.
 const KIND_CHIPS: [(Option<ContactKind>, &str); 5] = [
@@ -37,6 +130,82 @@ const KIND_CHIPS: [(Option<ContactKind>, &str); 5] = [
     (Some(ContactKind::Room), "Room"),
     (Some(ContactKind::Sensor), "Sensor"),
 ];
+
+/// Counts `[All, Chat, Repeater, Room, Sensor]` in a single pass with zero
+/// clones. Unknown [`ContactKind::Other`] contacts increment only `All`.
+fn count_by_kind(contacts: &[Contact]) -> [usize; 5] {
+    let mut counts = [0usize; 5];
+
+    for contact in contacts {
+        counts[0] += 1;
+
+        match contact.kind {
+            ContactKind::Chat => counts[1] += 1,
+            ContactKind::Repeater => counts[2] += 1,
+            ContactKind::Room => counts[3] += 1,
+            ContactKind::Sensor => counts[4] += 1,
+            ContactKind::Other(_) => {}
+        }
+    }
+
+    counts
+}
+
+/// Maps `path_len` into an unsigned sort rank so `Direct (0) < 1 hop (1) < …`
+/// and unknown/flood routes (`< 0`) sort last (`u8::MAX`).
+fn path_rank(path_len: i8) -> u8 {
+    if path_len < 0 {
+        u8::MAX
+    } else {
+        path_len as u8
+    }
+}
+
+/// Sorts `contacts` in place with a deterministic total order: primary column
+/// `col` in direction `dir`, breaking ties by trimmed lowercase name ascending
+/// and then `public_key` ascending.
+fn sort_contacts(contacts: &mut [Contact], col: SortColumn, dir: SortDir) {
+    let norm_name = |c: &Contact| c.name.trim().to_lowercase();
+
+    match (col, dir) {
+        (SortColumn::Kind, SortDir::Asc) => {
+            contacts.sort_by_cached_key(|c| (c.kind.label(), norm_name(c), c.public_key.clone()));
+        }
+        (SortColumn::Kind, SortDir::Desc) => {
+            contacts.sort_by_cached_key(|c| {
+                (Reverse(c.kind.label()), norm_name(c), c.public_key.clone())
+            });
+        }
+        (SortColumn::Name, SortDir::Asc) => {
+            contacts.sort_by_cached_key(|c| (norm_name(c), c.public_key.clone()));
+        }
+        (SortColumn::Name, SortDir::Desc) => {
+            contacts.sort_by_cached_key(|c| (Reverse(norm_name(c)), c.public_key.clone()));
+        }
+        (SortColumn::Path, SortDir::Asc) => {
+            contacts.sort_by_cached_key(|c| {
+                (path_rank(c.path_len), norm_name(c), c.public_key.clone())
+            });
+        }
+        (SortColumn::Path, SortDir::Desc) => {
+            contacts.sort_by_cached_key(|c| {
+                (
+                    Reverse(path_rank(c.path_len)),
+                    norm_name(c),
+                    c.public_key.clone(),
+                )
+            });
+        }
+        (SortColumn::Heard, SortDir::Asc) => {
+            contacts.sort_by_cached_key(|c| (c.last_advert, norm_name(c), c.public_key.clone()));
+        }
+        (SortColumn::Heard, SortDir::Desc) => {
+            contacts.sort_by_cached_key(|c| {
+                (Reverse(c.last_advert), norm_name(c), c.public_key.clone())
+            });
+        }
+    }
+}
 
 /// The tooltip of a button that needs a connected session, `None` when it
 /// has one.
@@ -81,7 +250,8 @@ type RemoveCallback = Rc<dyn Fn(String, Contact, &mut Window, &mut App)>;
 type CloseCallback = Rc<dyn Fn(&mut Window, &mut App)>;
 
 /// The Contacts view entity: owns the search field, active kind filter,
-/// scroll handle, import dialog, and pending contact removal confirmation.
+/// sort state, revision-keyed contact cache, virtualized scroll handle, import
+/// dialog, and pending contact removal confirmation.
 pub struct Contacts {
     /// Shared application state.
     ui: Entity<Ui>,
@@ -93,8 +263,22 @@ pub struct Contacts {
     query: String,
     /// Single-line search input state.
     search_input: Entity<InputState>,
+    /// Sync handle for programmatic clears of `search_input`.
+    search_sync: ValueSync,
     /// Selected contact kind filter, or `None` for all kinds.
     kind: Option<ContactKind>,
+    /// Active sort column.
+    sort_col: SortColumn,
+    /// Active sort direction.
+    sort_dir: SortDir,
+    /// Inputs that populated `total`, `kind_counts`, and `visible`.
+    cache_key: Option<ContactsCacheKey>,
+    /// Total number of contacts stored for the current node.
+    total: usize,
+    /// Single-pass counts `[All, Chat, Repeater, Room, Sensor]` for the node.
+    kind_counts: [usize; 5],
+    /// Filtered and sorted contacts backing the virtualized list.
+    visible: Arc<Vec<Contact>>,
     /// Pending import dialog binding, cleared if the session leaves its radio.
     importing: Option<Pending<()>>,
     /// Mounted import dialog view entity while `importing` is `Some`.
@@ -104,8 +288,8 @@ pub struct Contacts {
     removing: Option<Pending<Contact>>,
     /// Focus handle for the active removal confirmation, dropped when closed.
     remove_focus: Option<FocusHandle>,
-    /// Scroll handle for the contacts list.
-    scroll: ScrollHandle,
+    /// Scroll handle for the virtualized contacts list.
+    scroll: UniformListScrollHandle,
     /// Entity and input subscriptions kept alive with this view.
     _subscriptions: Vec<Subscription>,
 }
@@ -161,7 +345,7 @@ impl Contacts {
 
             cx.notify();
         });
-        let (_, search_subs) = views::input::observe_value(
+        let (search_sync, search_subs) = views::input::observe_value(
             &search_input,
             window,
             cx,
@@ -181,14 +365,109 @@ impl Contacts {
             shell_focus,
             query: String::new(),
             search_input,
+            search_sync,
             kind: None,
+            sort_col: SortColumn::Name,
+            sort_dir: SortDir::Asc,
+            cache_key: None,
+            total: 0,
+            kind_counts: [0; 5],
+            visible: Arc::new(Vec::new()),
             importing: None,
             import_dialog: None,
             removing: None,
             remove_focus: None,
-            scroll: ScrollHandle::new(),
+            scroll: UniformListScrollHandle::new(),
             _subscriptions: subscriptions,
         }
+    }
+
+    /// Recomputes cached kind counts and filtered, sorted rows only when the
+    /// node, store revision, filter query/kind, or sort order changed.
+    fn refresh_cache(&mut self, ui: &Ui) {
+        let hit = self.cache_key.as_ref().is_some_and(
+            |(c_node, c_rev, c_query, c_kind, c_col, c_dir)| {
+                *c_node == ui.node
+                    && *c_rev == ui.revision
+                    && *c_query == self.query
+                    && *c_kind == self.kind
+                    && *c_col == self.sort_col
+                    && *c_dir == self.sort_dir
+            },
+        );
+
+        if hit {
+            return;
+        }
+
+        let all = ui.cached_contacts();
+        let total = all.len();
+        let kind_counts = count_by_kind(&all);
+        let mut visible = filter_contacts(&all, &self.query, self.kind);
+
+        sort_contacts(&mut visible, self.sort_col, self.sort_dir);
+
+        self.total = total;
+        self.kind_counts = kind_counts;
+        self.visible = Arc::new(visible);
+        self.cache_key = Some((
+            ui.node.clone(),
+            ui.revision,
+            self.query.clone(),
+            self.kind,
+            self.sort_col,
+            self.sort_dir,
+        ));
+    }
+
+    /// Selects `col` ascending, or flips the direction when already sorting by
+    /// `col`.
+    fn toggle_sort(&mut self, col: SortColumn, cx: &mut Context<Self>) {
+        if self.sort_col == col {
+            self.sort_dir = self.sort_dir.flip();
+        } else {
+            self.sort_col = col;
+            self.sort_dir = SortDir::Asc;
+        }
+
+        cx.notify();
+    }
+
+    /// Renders a clickable column header button that sorts by `col` and shows
+    /// the direction arrow when active.
+    fn sort_header(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        col: SortColumn,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let active = self.sort_col == col;
+        let text = if active {
+            format!("{label}{}", self.sort_dir.arrow())
+        } else {
+            label.to_string()
+        };
+        let theme = cx.theme();
+        let color = if active {
+            theme.foreground
+        } else {
+            theme.muted_foreground
+        };
+
+        views::labelled(
+            Button::new(id)
+                .text()
+                .xsmall()
+                .text_size(views::TEXT_EYEBROW)
+                .text_color(color)
+                .when(active, |b| b.font_weight(FontWeight::SEMIBOLD))
+                .label(text.clone())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.toggle_sort(col, cx);
+                })),
+            text,
+        )
     }
 
     /// Opens the import contact dialog bound to `pending`.
@@ -286,31 +565,40 @@ impl Render for Contacts {
             self.layers.push(PRIORITY_REMOVE_CONTACT, handle.clone());
         }
 
-        let (node, all, now) = {
-            let ui = self.ui.read(cx);
+        let (node, now, max_contacts) = {
+            let ui_handle = self.ui.clone();
+            let ui = ui_handle.read(cx);
+
             // The radio these buttons were drawn for; the session refuses a
             // command whose radio has changed since.
             let node = connected_node(&ui.state);
-            let all = match &ui.node {
-                Some(shown) => ui.store.contacts(shown).unwrap_or_else(|e| {
-                    tracing::warn!("list contacts: {e}");
-                    Vec::new()
-                }),
-                None => Vec::new(),
-            };
+            let max_contacts = ui.cached_device().and_then(|d| d.max_contacts);
 
-            (node, all, ui.now)
+            self.refresh_cache(ui);
+
+            (node, ui.now, max_contacts)
         };
         let connected = node.is_some();
         let title = needs_connection(connected);
-        let visible = filter_contacts(&all, &self.query, self.kind);
-        let detail = contact_count(visible.len(), all.len());
+        let total = self.total;
+        let shown = self.visible.len();
+        let kind_counts = self.kind_counts;
+        let detail = contact_count(shown, total);
         let theme = cx.theme();
         let bg = theme.background;
         let border = theme.border;
         let muted = theme.muted_foreground;
         let list_active = theme.list_active;
         let primary = theme.primary;
+        let capacity_badge = max_contacts.and_then(|max| {
+            let status = capacity_status(total, Some(max))?;
+            let (label, color) = match status {
+                CapacityStatus::Full => (format!("Table full ({total}/{max})"), theme.danger),
+                CapacityStatus::NearFull => (format!("Near limit ({total}/{max})"), theme.warning),
+            };
+
+            Some((label, color))
+        });
         let send = |command: Command| {
             let (ui, node) = (self.ui.clone(), node.clone());
 
@@ -321,6 +609,7 @@ impl Render for Contacts {
             }
         };
         let node_import = node.clone();
+        let node_rows = node.clone();
         let view_remove = cx.entity().clone();
         let on_remove: RemoveCallback = Rc::new(move |shown_node, contact, window, cx| {
             view_remove.update(cx, |this, cx| {
@@ -386,8 +675,8 @@ impl Render for Contacts {
             } else {
                 None
             };
-        let empty = visible.is_empty();
-        let empty_text = if all.is_empty() {
+        let empty = shown == 0;
+        let empty_text = if total == 0 {
             "No contacts yet"
         } else {
             "No contacts match"
@@ -401,6 +690,16 @@ impl Render for Contacts {
             .min_h_0()
             .flex()
             .flex_col()
+            .on_action(cx.listener(|this, _: &Close, window, cx| {
+                if this.importing.is_none() && this.removing.is_none() && !this.query.is_empty() {
+                    this.query.clear();
+                    this.search_sync
+                        .set_value(&this.search_input, String::new(), window, cx);
+                    cx.notify();
+                } else {
+                    cx.propagate();
+                }
+            }))
             .child(
                 div()
                     .id("pane-head")
@@ -433,7 +732,25 @@ impl Render for Contacts {
                                     .truncate()
                                     .child(views::text(detail)),
                             ),
-                    ),
+                    )
+                    .when_some(capacity_badge, |d, (label, color)| {
+                        d.child(
+                            div()
+                                .id("contacts-capacity")
+                                .test_support()
+                                .flex_none()
+                                .px(px(8.))
+                                .py(px(2.))
+                                .rounded(px(10.))
+                                .bg(color.opacity(0.15))
+                                .border_1()
+                                .border_color(color.opacity(0.4))
+                                .text_size(views::TEXT_CAPTION)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(color)
+                                .child(views::text(label)),
+                        )
+                    }),
             )
             .child(
                 div()
@@ -455,40 +772,45 @@ impl Render for Contacts {
                             .small()
                             .w(px(220.)),
                     )
-                    .children(KIND_CHIPS.into_iter().map(|(chip, label)| {
-                        let active = self.kind == chip;
-                        let count = filter_contacts(&all, "", chip).len();
+                    .children(
+                        KIND_CHIPS
+                            .into_iter()
+                            .enumerate()
+                            .map(|(ix, (chip, label))| {
+                                let active = self.kind == chip;
+                                let count = kind_counts[ix];
 
-                        Button::new(views::keyed_id("kind-chip", label))
-                            .secondary()
-                            .outline()
-                            .small()
-                            .rounded(px(14.))
-                            .selected(active)
-                            .when(active, |b| {
-                                b.bg(list_active)
-                                    .border_color(primary)
-                                    .font_weight(FontWeight::SEMIBOLD)
-                            })
-                            .accessibility_label(label)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.kind = chip;
-                                cx.notify();
-                            }))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.))
-                                    .child(views::text(label))
+                                Button::new(views::keyed_id("kind-chip", label))
+                                    .secondary()
+                                    .outline()
+                                    .small()
+                                    .rounded(px(14.))
+                                    .selected(active)
+                                    .when(active, |b| {
+                                        b.bg(list_active)
+                                            .border_color(primary)
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                    })
+                                    .accessibility_label(label)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.kind = chip;
+                                        cx.notify();
+                                    }))
                                     .child(
                                         div()
-                                            .text_size(views::TEXT_EYEBROW)
-                                            .text_color(muted)
-                                            .child(views::text(count.to_string())),
-                                    ),
-                            )
-                    }))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.))
+                                            .child(views::text(label))
+                                            .child(
+                                                div()
+                                                    .text_size(views::TEXT_EYEBROW)
+                                                    .text_color(muted)
+                                                    .child(views::text(count.to_string())),
+                                            ),
+                                    )
+                            }),
+                    )
                     .child(div().flex_1())
                     .child(views::labelled(
                         Button::new("contact-import")
@@ -557,9 +879,6 @@ impl Render for Contacts {
                     .test_support()
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.scroll)
-                    .vertical_scrollbar(&self.scroll)
                     .px(views::GUTTER)
                     .py(px(8.))
                     .flex()
@@ -580,6 +899,7 @@ impl Render for Contacts {
                             div()
                                 .id("contacts-table-head")
                                 .test_support()
+                                .flex_none()
                                 .flex()
                                 .items_center()
                                 .gap(px(8.))
@@ -590,39 +910,52 @@ impl Render for Contacts {
                                 .border_color(border)
                                 .text_size(views::TEXT_EYEBROW)
                                 .text_color(muted)
-                                .child(div().w(px(70.)).flex_none().child(views::text("Kind")))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w(px(120.))
-                                        .truncate()
-                                        .child(views::text("Name")),
-                                )
+                                .child(div().w(px(70.)).flex_none().flex().items_center().child(
+                                    self.sort_header("sort-kind", "Kind", SortColumn::Kind, cx),
+                                ))
+                                .child(div().flex_1().min_w(px(120.)).flex().items_center().child(
+                                    self.sort_header("sort-name", "Name", SortColumn::Name, cx),
+                                ))
                                 .child(div().w(px(110.)).flex_none().child(views::text("Key")))
-                                .child(
-                                    div()
-                                        .w(px(60.))
-                                        .flex_none()
-                                        .flex()
-                                        .justify_end()
-                                        .child(views::text("Path")),
-                                )
-                                .child(
-                                    div()
-                                        .w(px(70.))
-                                        .flex_none()
-                                        .flex()
-                                        .justify_end()
-                                        .child(views::text("Heard")),
-                                ),
+                                .child(div().w(px(60.)).flex_none().flex().justify_end().child(
+                                    self.sort_header("sort-path", "Path", SortColumn::Path, cx),
+                                ))
+                                .child(div().w(px(70.)).flex_none().flex().justify_end().child(
+                                    self.sort_header("sort-heard", "Heard", SortColumn::Heard, cx),
+                                )),
                         )
-                        .children(visible.into_iter().map(|contact| ContactRow {
-                            ui: self.ui.clone(),
-                            contact,
-                            now,
-                            node: node.clone(),
-                            on_remove: Rc::clone(&on_remove),
-                        }))
+                        .child(
+                            div()
+                                .relative()
+                                .flex_1()
+                                .min_h_0()
+                                .child(
+                                    gpui_kit::uniform_list(
+                                        "contacts-list",
+                                        shown,
+                                        cx.processor(
+                                            move |this, range: Range<usize>, _window, _cx| {
+                                                range
+                                                    .filter_map(|ix| {
+                                                        this.visible.get(ix).cloned().map(
+                                                            |contact| ContactRow {
+                                                                ui: this.ui.clone(),
+                                                                contact,
+                                                                now,
+                                                                node: node_rows.clone(),
+                                                                on_remove: Rc::clone(&on_remove),
+                                                            },
+                                                        )
+                                                    })
+                                                    .collect()
+                                            },
+                                        ),
+                                    )
+                                    .track_scroll(&self.scroll)
+                                    .size_full(),
+                                )
+                                .vertical_scrollbar(&self.scroll),
+                        )
                     }),
             )
             .when_some(self.import_dialog.clone(), |d, dialog| d.child(dialog))
@@ -662,8 +995,10 @@ impl RenderOnce for ContactRow {
         };
         let prefix = contact.prefix();
         let public_key = contact.public_key.clone();
+        let copy_key = public_key.clone();
         let key = public_key.clone();
         let reset_key = public_key.clone();
+        let ui_copy = ui.clone();
         let ui_message = ui.clone();
         let ui_share = ui.clone();
         let ui_reset = ui;
@@ -685,11 +1020,12 @@ impl RenderOnce for ContactRow {
         div()
             .id(views::keyed_id("contact-row", public_key.clone()))
             .test_support()
+            .w_full()
+            .h(px(36.))
             .flex()
             .items_center()
             .gap(px(8.))
             .px(px(8.))
-            .min_h(views::ROW_H)
             .border_b_1()
             .border_color(border)
             .hover(move |s| s.bg(hover_bg))
@@ -713,10 +1049,22 @@ impl RenderOnce for ContactRow {
                 div()
                     .w(px(110.))
                     .flex_none()
-                    .font_family(mono)
-                    .text_size(views::TEXT_CAPTION)
-                    .text_color(muted)
-                    .child(views::text(prefix)),
+                    .flex()
+                    .items_center()
+                    .child(views::labelled(
+                        Button::new(views::keyed_id("contact-key", public_key.clone()))
+                            .text()
+                            .xsmall()
+                            .font_family(mono)
+                            .text_size(views::TEXT_CAPTION)
+                            .text_color(muted)
+                            .tooltip("Copy public key")
+                            .label(prefix.clone())
+                            .on_click(move |_, _, cx| {
+                                ui_copy.update(cx, |ui, cx| ui.copy(&copy_key, cx));
+                            }),
+                        prefix,
+                    )),
             )
             .child(
                 div()
@@ -1159,6 +1507,113 @@ mod tests {
         assert_eq!(contact_count(1, 1), "1 contact");
         assert_eq!(contact_count(4, 4), "4 contacts");
         assert_eq!(contact_count(2, 4), "2 of 4 contacts");
+    }
+
+    #[test]
+    fn count_by_kind_counts_in_one_pass_including_other_and_empty() {
+        assert_eq!(count_by_kind(&[]), [0, 0, 0, 0, 0]);
+
+        let list = vec![
+            contact("Alice", 'a', ContactKind::Chat),
+            contact("Bob", 'b', ContactKind::Chat),
+            contact("Hilltop", 'c', ContactKind::Repeater),
+            contact("Town", 'd', ContactKind::Room),
+            contact("Plaza", 'e', ContactKind::Room),
+            contact("Gauge", 'f', ContactKind::Sensor),
+            contact("Mystery", '9', ContactKind::Other(99)),
+        ];
+
+        assert_eq!(count_by_kind(&list), [7, 2, 1, 2, 1]);
+    }
+
+    #[test]
+    fn sort_contacts_orders_by_heard_path_kind_and_name() {
+        let make = |name: &str, fill: char, kind: ContactKind, path_len: i8, last_advert: u32| {
+            let mut c = contact(name, fill, kind);
+
+            c.path_len = path_len;
+            c.last_advert = last_advert;
+            c
+        };
+        let fixture = vec![
+            make("   ", 'e', ContactKind::Sensor, 2, 300),
+            make("charlie", 'd', ContactKind::Chat, 0, 500),
+            make("Alpha", 'c', ContactKind::Room, -1, 0),
+            make("bravo", 'b', ContactKind::Repeater, 1, 100),
+            make("Alpha", 'a', ContactKind::Room, -1, 0),
+        ];
+        let keys = |list: &[Contact]| -> Vec<char> {
+            list.iter()
+                .map(|c| c.public_key.chars().next().unwrap())
+                .collect()
+        };
+
+        let cases = [
+            (
+                (SortColumn::Name, SortDir::Asc),
+                vec!['e', 'a', 'c', 'b', 'd'],
+            ),
+            (
+                (SortColumn::Name, SortDir::Desc),
+                vec!['d', 'b', 'a', 'c', 'e'],
+            ),
+            (
+                (SortColumn::Kind, SortDir::Asc),
+                vec!['d', 'b', 'a', 'c', 'e'],
+            ),
+            (
+                (SortColumn::Kind, SortDir::Desc),
+                vec!['e', 'a', 'c', 'b', 'd'],
+            ),
+            (
+                (SortColumn::Path, SortDir::Asc),
+                vec!['d', 'b', 'e', 'a', 'c'],
+            ),
+            (
+                (SortColumn::Path, SortDir::Desc),
+                vec!['a', 'c', 'e', 'b', 'd'],
+            ),
+            (
+                (SortColumn::Heard, SortDir::Asc),
+                vec!['a', 'c', 'b', 'e', 'd'],
+            ),
+            (
+                (SortColumn::Heard, SortDir::Desc),
+                vec!['d', 'e', 'b', 'a', 'c'],
+            ),
+        ];
+
+        for ((col, dir), expected) in cases {
+            let mut list = fixture.clone();
+
+            sort_contacts(&mut list, col, dir);
+            assert_eq!(keys(&list), expected, "sort by ({col:?}, {dir:?})");
+        }
+    }
+
+    #[test]
+    fn capacity_status_thresholds() {
+        assert_eq!(capacity_status(0, None), None);
+        assert_eq!(capacity_status(100, None), None);
+        assert_eq!(capacity_status(0, Some(0)), None);
+        assert_eq!(capacity_status(10, Some(0)), None);
+        assert_eq!(capacity_status(255, Some(255)), None);
+        assert_eq!(capacity_status(300, Some(255)), None);
+        assert_eq!(capacity_status(300, Some(256)), None);
+
+        assert_eq!(capacity_status(89, Some(100)), None);
+        assert_eq!(
+            capacity_status(90, Some(100)),
+            Some(CapacityStatus::NearFull)
+        );
+        assert_eq!(
+            capacity_status(99, Some(100)),
+            Some(CapacityStatus::NearFull)
+        );
+        assert_eq!(capacity_status(100, Some(100)), Some(CapacityStatus::Full));
+        assert_eq!(capacity_status(105, Some(100)), Some(CapacityStatus::Full));
+        assert_eq!(capacity_status(5, Some(6)), None);
+        assert_eq!(capacity_status(6, Some(6)), Some(CapacityStatus::Full));
     }
 
     /// A contact whose key is `fill` followed by 63 `1`s.

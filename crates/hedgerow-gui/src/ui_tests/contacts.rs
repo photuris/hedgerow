@@ -6,13 +6,14 @@ use gpui_kit::{
     MouseUpEvent, Role, TestAppContext,
     test::{ElementSnapshot, TestQueryExt as _, TestWindowExt as _},
 };
+use hedgerow_core::model::{Contact, ContactKind};
 use hedgerow_core::session::{Command, ConnState};
 
 use super::{
-    Fixture, button, button_in, device, other_node, raw_click, settle, setup, texts_in,
-    wait_session,
+    Fixture, button, button_in, device, in_app, other_node, raw_click, settle, setup, texts_in,
+    value_of, wait_session,
 };
-use crate::app::View;
+use crate::app::{SettingsTab, View};
 use crate::views;
 
 /// Whether a dialog currently renders a button labelled `label`.
@@ -419,5 +420,280 @@ fn shortcuts_do_nothing_under_a_dialog(cx: &mut TestAppContext) {
             .is_none())
             .unwrap(),
         "secondary-f must not open a collapsed sidebar under a dialog"
+    );
+}
+
+/// Returns `(public_key, name)` pairs ordered top-to-bottom by painted row `y`.
+fn visible_contact_order(
+    cx: &mut TestAppContext,
+    f: &Fixture,
+    contacts: &[(String, String)],
+) -> Vec<String> {
+    let mut positioned: Vec<(f32, String)> = cx
+        .update_window(f.window, |_, window, _| {
+            contacts
+                .iter()
+                .map(|(key, name)| {
+                    let row = window.find(views::keyed_id("contact-row", key.clone()));
+
+                    assert!(row.visible(), "contact row {name} must be visible");
+                    (f32::from(row.bounds().origin.y), name.clone())
+                })
+                .collect()
+        })
+        .expect("query contact row bounds");
+
+    positioned.sort_by(|a, b| a.0.total_cmp(&b.0));
+    positioned.into_iter().map(|(_, name)| name).collect()
+}
+
+#[gpui_kit::test]
+fn clicking_column_headers_sorts_contacts_and_toggles_direction(cx: &mut TestAppContext) {
+    let f = setup("contacts", cx);
+
+    // Give Town Room `last_advert = 0` (never heard / oldest) so Heard/Asc
+    // differs from the default Name/Asc order.
+    f.fake.state().contacts[5].last_advert = 0;
+    f.session.send(Command::Refresh);
+    settle(cx, f.window);
+
+    let pairs: Vec<(String, String)> = f
+        .fake
+        .state()
+        .contacts
+        .iter()
+        .map(|c| (c.public_key.clone(), c.name.clone()))
+        .collect();
+
+    assert_eq!(
+        visible_contact_order(cx, &f, &pairs),
+        vec!["Alice", "Bob", "Carol", "Dave", "Hilltop RPT", "Town Room"],
+        "default mount order must be Name ascending"
+    );
+    assert!(
+        texts_in(cx, f.window, "contacts-table-head")
+            .iter()
+            .any(|t| t == "Name ↑")
+    );
+
+    cx.update_window(f.window, |_, window, cx| {
+        window.click("sort-heard", cx);
+    })
+    .unwrap();
+    settle(cx, f.window);
+
+    let asc_order = visible_contact_order(cx, &f, &pairs);
+
+    assert_eq!(
+        asc_order,
+        vec!["Town Room", "Alice", "Bob", "Carol", "Dave", "Hilltop RPT"],
+        "clicking Heard once must put never-heard / oldest contacts first"
+    );
+    assert!(
+        texts_in(cx, f.window, "contacts-table-head")
+            .iter()
+            .any(|t| t == "Heard ↑")
+    );
+
+    cx.update_window(f.window, |_, window, cx| {
+        window.click("sort-heard", cx);
+    })
+    .unwrap();
+    settle(cx, f.window);
+
+    let mut expected_desc = asc_order;
+
+    expected_desc.reverse();
+
+    assert_eq!(
+        visible_contact_order(cx, &f, &pairs),
+        expected_desc,
+        "clicking Heard a second time must reverse the order"
+    );
+    assert!(
+        texts_in(cx, f.window, "contacts-table-head")
+            .iter()
+            .any(|t| t == "Heard ↓")
+    );
+}
+
+#[gpui_kit::test]
+fn clicking_contact_key_copies_full_public_key_and_escape_clears_filter(cx: &mut TestAppContext) {
+    let f = setup("contacts", cx);
+    let alice_key = f.fake.state().contacts[0].public_key.clone();
+    let all_keys: Vec<String> = f
+        .fake
+        .state()
+        .contacts
+        .iter()
+        .map(|c| c.public_key.clone())
+        .collect();
+
+    assert_eq!(alice_key.len(), 64);
+
+    cx.update_window(f.window, |_, window, cx| {
+        window.click(views::keyed_id("contact-key", alice_key.clone()), cx);
+    })
+    .unwrap();
+    settle(cx, f.window);
+
+    assert!(
+        texts_in(cx, f.window, "toast")
+            .iter()
+            .any(|t| t == "Copied"),
+        "clicking the key prefix must show the Copied toast: {:?}",
+        texts_in(cx, f.window, "toast")
+    );
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some(alice_key.clone()),
+        "clipboard must contain Alice's full 64-hex public key"
+    );
+
+    cx.update_window(f.window, |_, window, cx| {
+        window.click("contact-search", cx);
+        window.input("ali", cx);
+    })
+    .unwrap();
+    settle(cx, f.window);
+
+    assert_eq!(value_of(cx, f.window, "contact-search"), "ali");
+    assert!(
+        cx.update_window(f.window, |_, window, _| {
+            window
+                .try_find(views::keyed_id("contact-row", alice_key.clone()))
+                .is_some()
+                && window
+                    .try_find(views::keyed_id("contact-row", all_keys[1].clone()))
+                    .is_none()
+        })
+        .unwrap(),
+        "typing 'ali' must filter down to Alice"
+    );
+
+    cx.update_window(f.window, |_, window, cx| {
+        window.press("escape", cx);
+    })
+    .unwrap();
+    settle(cx, f.window);
+
+    assert_eq!(value_of(cx, f.window, "contact-search"), "");
+    assert_eq!(cx.update(|cx| f.ui.read(cx).view.clone()), View::Contacts);
+    assert!(
+        texts_in(cx, f.window, "pane-head")
+            .iter()
+            .any(|t| t == "6 contacts"),
+        "Escape must restore all 6 contacts: {:?}",
+        texts_in(cx, f.window, "pane-head")
+    );
+    assert!(
+        cx.update_window(f.window, |_, window, _| {
+            all_keys.iter().all(|key| {
+                window
+                    .try_find(views::keyed_id("contact-row", key.clone()))
+                    .is_some()
+            })
+        })
+        .unwrap(),
+        "all 6 contact rows must render after Escape clears the filter"
+    );
+}
+
+#[gpui_kit::test]
+fn capacity_warning_shows_for_exact_limit_and_stays_hidden_when_saturated(cx: &mut TestAppContext) {
+    let f = setup("contacts", cx);
+    let original_contacts = f.fake.state().contacts.clone();
+
+    assert_eq!(device(cx, &f).max_contacts, Some(255));
+    assert!(
+        cx.update_window(f.window, |_, window, _| {
+            window.try_find("contacts-capacity").is_none()
+        })
+        .unwrap(),
+        "saturated max_contacts (255) must not show a capacity badge"
+    );
+
+    // Raise the contact count to 255 while max_contacts remains saturated at 255:
+    // the warning must still stay hidden because 255 is only a lower bound.
+    {
+        let mut st = f.fake.state();
+
+        for idx in st.contacts.len()..255 {
+            st.contacts.push(Contact {
+                public_key: format!("{idx:064x}"),
+                name: format!("Node {idx:03}"),
+                kind: ContactKind::Chat,
+                path_len: 1,
+                last_advert: 1_760_000_000,
+                lat: 0,
+                lon: 0,
+                last_modified: 0,
+            });
+        }
+    }
+
+    f.session.send(Command::Refresh);
+    settle(cx, f.window);
+
+    assert!(
+        texts_in(cx, f.window, "pane-head")
+            .iter()
+            .any(|t| t == "255 contacts"),
+        "header must report 255 contacts: {:?}",
+        texts_in(cx, f.window, "pane-head")
+    );
+    assert!(
+        cx.update_window(f.window, |_, window, _| {
+            window.try_find("contacts-capacity").is_none()
+        })
+        .unwrap(),
+        "saturated max_contacts (255) must stay hidden even at 255 contacts"
+    );
+
+    in_app(cx, &f, |ui, cx| {
+        ui.open_settings(SettingsTab::Device, cx);
+    });
+    settle(cx, f.window);
+
+    assert!(
+        cx.update_window(f.window, |_, window, _| {
+            window.try_find("device-contacts-capacity").is_none()
+        })
+        .unwrap(),
+        "Device view must hide capacity badge when max_contacts is saturated (255)"
+    );
+
+    // Now set an exact known limit matching the 6 demo contacts.
+    {
+        let mut st = f.fake.state();
+
+        st.contacts = original_contacts;
+        st.device.max_contacts = Some(6);
+    }
+
+    f.session.send(Command::Refresh);
+    settle(cx, f.window);
+
+    in_app(cx, &f, |ui, cx| {
+        ui.view = View::Contacts;
+        cx.notify();
+    });
+    settle(cx, f.window);
+
+    assert_eq!(
+        texts_in(cx, f.window, "contacts-capacity"),
+        vec!["Table full (6/6)"],
+        "Contacts header must show exact Table full badge"
+    );
+
+    in_app(cx, &f, |ui, cx| {
+        ui.open_settings(SettingsTab::Device, cx);
+    });
+    settle(cx, f.window);
+
+    assert_eq!(
+        texts_in(cx, f.window, "device-contacts-capacity"),
+        vec!["Table full"],
+        "Device facts must show Table full badge for exact limit"
     );
 }

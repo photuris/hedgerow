@@ -26,6 +26,7 @@ use crate::format;
 use crate::views::{
     self,
     confirm::{ConfirmProps, Pending},
+    contacts::{CapacityStatus, MAX_CONTACTS_SATURATED, capacity_status},
     input::{Ownership, ValueSync},
     layers::{LayerStack, PRIORITY_SETTINGS},
 };
@@ -1055,11 +1056,20 @@ impl Render for DeviceView {
             self.layers.push(PRIORITY_SETTINGS, handle.clone());
         }
 
-        let (state, info) = {
+        let (state, info, contact_count) = {
             let ui = self.ui.read(cx);
             let live = current_device(ui).filter(|d| d.node_id == self.node_id);
+            let contact_count = if ui.node.as_deref() == Some(self.node_id.as_str()) {
+                ui.cached_contacts().len()
+            } else {
+                0
+            };
 
-            (ui.state.clone(), live.unwrap_or_else(|| self.info.clone()))
+            (
+                ui.state.clone(),
+                live.unwrap_or_else(|| self.info.clone()),
+                contact_count,
+            )
         };
 
         self.info = info.clone();
@@ -1205,7 +1215,7 @@ impl Render for DeviceView {
             format!("{mv} mV · {}%", format::battery_percent(mv))
         });
         let max_contacts = match info.max_contacts {
-            Some(255) => "≥255".to_string(),
+            Some(MAX_CONTACTS_SATURATED) => "≥255".to_string(),
             Some(n) => n.to_string(),
             None => "Unknown".to_string(),
         };
@@ -1218,6 +1228,29 @@ impl Render for DeviceView {
         let secondary = theme.secondary;
         let muted = theme.muted_foreground;
         let danger = theme.danger;
+        let warning = theme.warning;
+        let contacts_capacity = capacity_status(contact_count, info.max_contacts).map(|status| {
+            let (label, color) = match status {
+                CapacityStatus::Full => ("Table full", danger),
+                CapacityStatus::NearFull => ("Near limit", warning),
+            };
+
+            div()
+                .id("device-contacts-capacity")
+                .test_support()
+                .flex_none()
+                .px(px(6.))
+                .py(px(1.))
+                .rounded(px(8.))
+                .bg(color.opacity(0.15))
+                .border_1()
+                .border_color(color.opacity(0.4))
+                .text_size(views::TEXT_EYEBROW)
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(color)
+                .child(views::text(label))
+                .into_any_element()
+        });
         let ui_copy = self.ui.clone();
         let key_copy = info.node_id.clone();
         let copy_button = views::labelled(
@@ -1325,7 +1358,12 @@ impl Render for DeviceView {
                         cx,
                     ))
                     .child(fact_row("Battery", battery, None, cx))
-                    .child(fact_row("Max contacts", max_contacts, None, cx))
+                    .child(fact_row(
+                        "Max contacts",
+                        max_contacts,
+                        contacts_capacity,
+                        cx,
+                    ))
                     .child(fact_row(
                         "Max channels",
                         info.max_channels
