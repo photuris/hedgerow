@@ -1380,6 +1380,20 @@ fn per_thread_draft_survives_same_update_switch_and_drops_stale_opening_edits(
 ) {
     let f = setup("contacts", cx);
     let input = open_composer(cx, &f);
+    // Keep a strong handle to the retiring Composer across unmount and reopen
+    // so its input subscriptions stay alive and must rely on `self.active == false`
+    // to reject delayed edits.
+    let retired_composer = cx.update(|cx| {
+        f.shell
+            .read(cx)
+            .chat_composer(cx)
+            .expect("mounted composer")
+    });
+    let ch0_key = cx.update(|cx| {
+        let ui = f.ui.read(cx);
+
+        ChatTarget::of(&ui.store, ui.node.clone(), ThreadId::Channel(0)).key()
+    });
 
     // Type a draft, switch to channel 1 in the SAME update without settling,
     // and simulate a delayed blur/IME cancellation on the retiring textarea
@@ -1424,15 +1438,22 @@ fn per_thread_draft_survives_same_update_switch_and_drops_stale_opening_edits(
         "returning to channel 0 must restore its draft"
     );
 
-    // A stale edit arriving on the retired opening's textarea cannot overwrite
-    // the newly mounted opening's draft under the same key.
+    // A stale edit arriving on the retired opening's textarea (while the
+    // retired Composer is still alive) cannot overwrite either the reopened
+    // textarea OR the saved `Ui::draft()` under the same key.
     raw_text(cx, f.window, &input, "stale overwrite");
     settle(cx, f.window);
     assert_eq!(
         value_of(cx, f.window, "composer"),
         "unsaved same-turn draft",
-        "retired composer edits must never overwrite a newer opening's draft"
+        "retired composer edits must never overwrite a newer opening's textarea"
     );
+    assert_eq!(
+        cx.update(|cx| f.ui.read(cx).draft(&ch0_key)),
+        "unsaved same-turn draft",
+        "retired composer edits must never corrupt the saved Ui::draft()"
+    );
+    drop(retired_composer);
 
     // Sending channel 0's draft clears it permanently while keeping channel 1's draft.
     cx.update_window(f.window, |_, window, cx| {
@@ -1539,14 +1560,30 @@ fn message_context_menu_copies_and_inserts_mention(cx: &mut TestAppContext) {
         "clicking Mention must close msg-menu"
     );
 
-    // Direct messages show Copy message without Mention.
-    in_app(cx, &f, |ui, cx| ui.select(alice(), cx));
-    settle(cx, f.window);
+    // Direct messages show Copy message without Mention, even when the stored
+    // DM row carries a non-empty `sender` name.
+    let named_dm_id = in_app(cx, &f, |ui, cx| {
+        let dm = NewMessage {
+            thread: alice(),
+            direction: Direction::In,
+            sender: Some("Alice".into()),
+            text: "direct message with explicit sender".into(),
+            sender_ts: fresh_ts(),
+            received_at: app::now_secs(),
+            path_len: None,
+            snr: None,
+            status: DeliveryStatus::Received,
+        };
+        let id = ui.store.insert_message(&node, &dm).unwrap().unwrap();
 
-    let dm_id = *incoming_bubble_ids(cx, &f)
-        .first()
-        .expect("Alice DM has an incoming message");
-    let dm_key = u64::try_from(dm_id).unwrap();
+        ui.select(alice(), cx);
+        ui.bump(cx);
+
+        id
+    });
+    let dm_key = u64::try_from(named_dm_id).unwrap();
+
+    settle(cx, f.window);
 
     raw_right_click(cx, &f, ("msg", dm_key));
     settle(cx, f.window);
@@ -1648,7 +1685,10 @@ fn deferred_incoming_read_and_reveal_callbacks_recheck_focus_and_channel_at_deli
         );
     }
 
-    // Sub-case C: reveal-center callback fires after switching away to Contacts.
+    // Sub-case C: reveal-center callback fires after switching away to Contacts
+    // while a strong handle keeps the retired Chat entity alive so
+    // `weak.upgrade()` succeeds and the delivery guard (`still_valid`) itself
+    // must reject the stale view.
     {
         let f = setup("contacts", cx);
         let node = device(cx, &f).node_id;
@@ -1686,24 +1726,122 @@ fn deferred_incoming_read_and_reveal_callbacks_recheck_focus_and_channel_at_deli
         cx.update_window(f.window, |_, window, cx| window.render_frame(cx))
             .unwrap();
 
-        let dropped = cx.update(|cx| {
-            f.shell
-                .read(cx)
+        let (retained_chat, dropped, scroll_before) = cx.update(|cx| {
+            let shell = f.shell.read(cx);
+            let chat = shell
+                .chat_entity()
+                .expect("chat must be mounted after open_message");
+            let dropped = shell
                 .chat_reveal_center_dropped(cx)
-                .expect("chat must be mounted after open_message")
+                .expect("mounted chat reveal_center_dropped");
+            let scroll_before = chat.read(cx).list_state().logical_scroll_top();
+
+            (chat, dropped, scroll_before)
         });
 
-        // Switch away to Contacts BEFORE pumping the queued reveal-center callback.
+        // Switch away to Contacts BEFORE pumping the queued reveal-center
+        // callback while holding `retained_chat` alive.
         in_app(cx, &f, |ui, cx| {
             ui.view = View::Contacts;
             cx.notify();
         });
         settle(cx, f.window);
 
+        let scroll_after = cx.update(|cx| retained_chat.read(cx).list_state().logical_scroll_top());
+
         assert_eq!(cx.update(|cx| f.ui.read(cx).view.clone()), View::Contacts);
         assert!(
             dropped.get() >= 1,
             "stale reveal-center callback must drop cleanly and increment reveal_center_dropped"
         );
+        assert_eq!(
+            scroll_after, scroll_before,
+            "dropped reveal-center callback must not mutate the retired chat's scroll offset"
+        );
+        drop(retained_chat);
+    }
+
+    // Sub-case D: reveal-center callback fires after channel 0's secret is
+    // replaced in SQLite while `ui.view` stays on channel 0 and Chat stays
+    // alive, exercising the live `ChatTarget::of` delivery guard independently.
+    {
+        let f = setup("contacts", cx);
+        let node = device(cx, &f).node_id;
+        let reveal_id = in_app(cx, &f, |ui, cx| {
+            let mut target = None;
+
+            for n in 0..40 {
+                let text = if n == 20 {
+                    "channel swap reveal target".to_string()
+                } else {
+                    format!("row {n}\n{}", "variable height\n".repeat(n % 4 + 1))
+                };
+                let id = ui
+                    .store
+                    .insert_message(&node, &incoming(&text))
+                    .unwrap()
+                    .unwrap();
+
+                if n == 20 {
+                    target = Some(id);
+                }
+            }
+
+            ui.bump(cx);
+
+            target.unwrap()
+        });
+
+        settle(cx, f.window);
+        in_app(cx, &f, |ui, cx| {
+            let target = ChatTarget::of(&ui.store, ui.node.clone(), ThreadId::Channel(0));
+
+            ui.open_message(&target, reveal_id, cx);
+        });
+        cx.update_window(f.window, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+
+        let (retained_chat, dropped, scroll_before) = cx.update(|cx| {
+            let shell = f.shell.read(cx);
+            let chat = shell
+                .chat_entity()
+                .expect("chat must be mounted after open_message");
+            let dropped = shell
+                .chat_reveal_center_dropped(cx)
+                .expect("mounted chat reveal_center_dropped");
+            let scroll_before = chat.read(cx).list_state().logical_scroll_top();
+
+            (chat, dropped, scroll_before)
+        });
+
+        // Replace channel 0's secret in SQLite without changing `ui.view` or
+        // unmounting Chat BEFORE pumping the queued reveal-center callback.
+        in_app(cx, &f, |ui, _| {
+            let mut channels = ui.store.channels(&node).unwrap();
+
+            channels[0] = Channel {
+                idx: 0,
+                name: "Swapped reveal".into(),
+                secret: [11; 16],
+            };
+            ui.store.replace_channels(&node, &channels).unwrap();
+        });
+        cx.update_window(f.window, |_, window, cx| {
+            window.simulate_next_frame(cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+
+        let scroll_after = cx.update(|cx| retained_chat.read(cx).list_state().logical_scroll_top());
+
+        assert!(
+            dropped.get() >= 1,
+            "reveal-center callback must drop when live channel secret changed before delivery"
+        );
+        assert_eq!(
+            scroll_after, scroll_before,
+            "dropped reveal-center callback must not scroll after channel replacement"
+        );
+        drop(retained_chat);
     }
 }

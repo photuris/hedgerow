@@ -1616,6 +1616,25 @@ impl Shell {
             .as_ref()
             .map(|(_, chat)| chat.read(cx).reveal_center_dropped())
     }
+
+    /// Returns a strong handle to the mounted [`Chat`] entity when a thread is
+    /// open, for tests verifying delivery-time guards while the entity is alive.
+    #[cfg(test)]
+    pub(crate) fn chat_entity(&self) -> Option<Entity<Chat>> {
+        self.chat.as_ref().map(|(_, chat)| chat.clone())
+    }
+
+    /// Returns a strong handle to the mounted chat's [`crate::views::composer::Composer`]
+    /// entity when a thread is open.
+    #[cfg(test)]
+    pub(crate) fn chat_composer(
+        &self,
+        cx: &gpui_kit::App,
+    ) -> Option<Entity<crate::views::composer::Composer>> {
+        self.chat
+            .as_ref()
+            .map(|(_, chat)| chat.read(cx).composer_entity())
+    }
 }
 
 impl Render for Shell {

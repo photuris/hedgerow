@@ -1032,6 +1032,13 @@ impl Chat {
         self.composer.read(cx).input().clone()
     }
 
+    /// Returns a strong handle to the mounted [`Composer`] entity for headless
+    /// UI tests verifying retired-composer deactivation.
+    #[cfg(test)]
+    pub(crate) fn composer_entity(&self) -> Entity<Composer> {
+        self.composer.clone()
+    }
+
     /// Returns a clone of the virtualized [`ListState`] for headless UI tests.
     #[cfg(test)]
     pub(crate) fn list_state(&self) -> ListState {
