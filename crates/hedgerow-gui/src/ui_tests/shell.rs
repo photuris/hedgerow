@@ -2970,4 +2970,43 @@ mod palette_and_perf_shell {
             "show_toast() must render toast-info"
         );
     }
+
+    #[gpui_kit::test]
+    fn wraparound_scrolls_last_row_into_view_at_full_row_height(cx: &mut TestAppContext) {
+        let f = setup("contacts", cx);
+        press_chord(cx, &f, "k");
+
+        let len = palette_row_labels(cx, &f).len();
+        assert!(len > 12, "fixture should overflow 360px palette viewport");
+
+        cx.update_window(f.window, |_, window, _| {
+            let first = window.find(("palette-row", 0usize));
+            assert_eq!(
+                first.bounds().size.height,
+                crate::views::ROW_H,
+                "unfiltered palette rows must not flex-shrink below ROW_H"
+            );
+        })
+        .unwrap();
+
+        press_key(cx, &f, "up");
+        cx.update_window(f.window, |_, window, _| {
+            let list = window.find("palette-list").bounds();
+            let last = window.find(("palette-row", len - 1));
+            let last_bounds = last.bounds();
+            let rail = window.find("palette-active-rail").bounds();
+
+            assert!(last.visible(), "wrapped last row must be visible: {last:?}");
+            assert_eq!(last_bounds.size.height, crate::views::ROW_H);
+            assert!(
+                last_bounds.top() >= list.top() && last_bounds.bottom() <= list.bottom(),
+                "wrapped last row ({last_bounds:?}) must sit inside palette list ({list:?})"
+            );
+            assert!(
+                rail.top() >= list.top() && rail.bottom() <= list.bottom(),
+                "active rail ({rail:?}) must sit inside palette list ({list:?})"
+            );
+        })
+        .unwrap();
+    }
 }

@@ -625,6 +625,7 @@ impl Palette {
             .role(Role::Button)
             .aria_label(label.clone())
             .relative()
+            .flex_none()
             .w_full()
             .h(views::ROW_H)
             .pl(px(12.))
@@ -724,6 +725,7 @@ impl Render for Palette {
                 div()
                     .id(sec_id)
                     .test_support()
+                    .flex_none()
                     .px(px(10.))
                     .pt(top_pad)
                     .pb(px(4.))
@@ -827,7 +829,6 @@ impl Render for Palette {
                     .max_h(px(360.))
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
-                    .vertical_scrollbar(&self.scroll)
                     .p(px(6.))
                     .flex()
                     .flex_col()
@@ -845,7 +846,10 @@ impl Render for Palette {
                                 .child(views::text("No matching results")),
                         )
                     })
-                    .children(children),
+                    .children(children)
+                    // Attach the scrollbar overlay after list children so ScrollHandle
+                    // child indices match palette_child_index without a leading offset.
+                    .vertical_scrollbar(&self.scroll),
             )
             .child(
                 div()
