@@ -2115,3 +2115,859 @@ fn sidebar_polish_conn_chip_search_clear_sender_preview_and_mark_all_read(cx: &m
         "mark-all-read must be disabled when total unread is 0"
     );
 }
+
+mod palette_and_perf_shell {
+    use hedgerow_core::model::{Contact, ContactKind};
+
+    use super::*;
+    use crate::views::toast::StatusTone;
+
+    /// Presses `key` in the test window and settles.
+    fn press_key(cx: &mut TestAppContext, f: &Fixture, key: &str) {
+        cx.update_window(f.window, |_, window, cx| {
+            window.press(key, cx);
+        })
+        .expect("press key");
+        settle(cx, f.window);
+    }
+
+    /// Replaces the palette filter input's text with `text` and settles.
+    fn type_palette_query(cx: &mut TestAppContext, f: &Fixture, text: &str) {
+        cx.update_window(f.window, |_, window, cx| {
+            window.click("palette-input", cx);
+            window.press("secondary-a", cx);
+            window.press("backspace", cx);
+
+            if !text.is_empty() {
+                window.input(text, cx);
+            }
+        })
+        .expect("type_palette_query");
+        settle(cx, f.window);
+    }
+
+    /// Accessible labels of every rendered palette row in order.
+    fn palette_row_labels(cx: &mut TestAppContext, f: &Fixture) -> Vec<String> {
+        cx.update_window(f.window, |_, window, _| {
+            window
+                .within("palette-list")
+                .find_all_by_role(Role::Button)
+                .into_iter()
+                .filter_map(|el| el.label().map(str::to_string))
+                .collect()
+        })
+        .expect("read palette row labels")
+    }
+
+    #[gpui_kit::test]
+    fn ctrl_k_opens_focuses_escape_closes_and_modal_blocks(cx: &mut TestAppContext) {
+        let f = setup("contacts", cx);
+
+        press_chord(cx, &f, "k");
+
+        assert!(cx.update(|cx| f.ui.read(cx).palette_open));
+        assert!(
+            cx.update_window(f.window, |_, window, _| {
+                window.try_find("palette").is_some()
+                    && window.try_find("palette-active-rail").is_some()
+                    && window.find("palette-input").focused() == Some(true)
+            })
+            .unwrap(),
+            "Ctrl+K must open palette, render active rail, and focus palette-input"
+        );
+        assert!(
+            texts_in(cx, f.window, "palette-footer")
+                .iter()
+                .any(|t| t == "↑↓ navigate · ↵ select · Esc close")
+        );
+
+        press_key(cx, &f, "escape");
+
+        assert!(!cx.update(|cx| f.ui.read(cx).palette_open));
+        assert!(
+            cx.update_window(f.window, |_, window, _| {
+                window.try_find("palette").is_none() && window.find("shell").focused() == Some(true)
+            })
+            .unwrap(),
+            "Escape must close palette and restore focus to shell"
+        );
+
+        // Open Remove contact confirmation modal and verify Ctrl+K is blocked by !Modal.
+        let first_key = f.fake.state().contacts[0].public_key.clone();
+        let contact_row = views::keyed_id("contact-row", first_key);
+        let remove = super::super::button_in(cx, f.window, contact_row, "Remove");
+        let pos = remove.bounds().center();
+
+        cx.update_window(f.window, |_, window, cx| {
+            let modifiers = window.modifiers();
+
+            window.dispatch_event(
+                MouseMoveEvent {
+                    position: pos,
+                    pressed_button: None,
+                    modifiers,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.dispatch_event(
+                MouseDownEvent {
+                    button: MouseButton::Left,
+                    position: pos,
+                    modifiers,
+                    click_count: 1,
+                    first_mouse: false,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.dispatch_event(
+                MouseUpEvent {
+                    button: MouseButton::Left,
+                    position: pos,
+                    modifiers,
+                    click_count: 1,
+                }
+                .to_platform_input(),
+                cx,
+            );
+        })
+        .expect("open remove contact modal");
+        settle(cx, f.window);
+
+        assert!(
+            cx.update_window(f.window, |_, window, _| window.try_find("dialog").is_some())
+                .unwrap(),
+            "remove confirmation modal must be open"
+        );
+
+        press_chord(cx, &f, "k");
+
+        assert!(
+            !cx.update(|cx| f.ui.read(cx).palette_open),
+            "Ctrl+K must be blocked while another Modal is open"
+        );
+        assert!(
+            cx.update_window(f.window, |_, window, _| {
+                window.try_find("palette").is_none()
+            })
+            .unwrap()
+        );
+    }
+
+    #[gpui_kit::test]
+    fn dedup_and_keyboard_navigation_selects_item(cx: &mut TestAppContext) {
+        let f = setup("contacts", cx);
+
+        press_chord(cx, &f, "k");
+
+        // Empty query: Alice has a visible DM, so she appears once (Conversations, not Contacts).
+        let labels = palette_row_labels(cx, &f);
+        let alice_count = labels.iter().filter(|l| l.as_str() == "Alice").count();
+
+        assert_eq!(
+            alice_count, 1,
+            "Alice must appear once for empty query, not duplicated in Contacts: {labels:?}"
+        );
+        assert!(
+            labels.iter().any(|l| l == "Carol"),
+            "Carol has no DM so she must appear under Contacts: {labels:?}"
+        );
+
+        // Query "Ali": Alice appears once under Conversations and Contacts section is omitted.
+        type_palette_query(cx, &f, "Ali");
+        let labels = palette_row_labels(cx, &f);
+
+        assert_eq!(labels, vec!["Alice"]);
+        assert!(
+            cx.update_window(f.window, |_, window, _| {
+                window.try_find("palette-section-conversations").is_some()
+                    && window.try_find("palette-section-contacts").is_none()
+            })
+            .unwrap(),
+            "for query 'Ali', Alice must appear only in Conversations"
+        );
+
+        // Query Alice's hex key prefix "a1a1a1": title "Alice" does not match,
+        // so Alice is absent from Conversations and surfaces once under Contacts.
+        type_palette_query(cx, &f, "a1a1a1");
+        let labels = palette_row_labels(cx, &f);
+
+        assert_eq!(
+            labels,
+            vec!["Alice"],
+            "searching Alice's hex key prefix must surface Alice once under Contacts"
+        );
+        assert!(
+            cx.update_window(f.window, |_, window, _| {
+                window.try_find("palette-section-conversations").is_none()
+                    && window.try_find("palette-section-contacts").is_some()
+            })
+            .unwrap(),
+            "for hex prefix query 'a1a1a1', Alice must appear under Contacts only"
+        );
+
+        // Clear query and navigate with ArrowDown / ArrowUp + Enter.
+        // Sidebar visible thread order: Public (0), #test (1), #local (2), ...
+        type_palette_query(cx, &f, "");
+        press_key(cx, &f, "down"); // -> #test (1)
+        press_key(cx, &f, "down"); // -> #local (2)
+        press_key(cx, &f, "up"); // -> #test (1)
+        press_key(cx, &f, "enter");
+
+        assert!(!cx.update(|cx| f.ui.read(cx).palette_open));
+        assert_eq!(
+            cx.update(|cx| f.ui.read(cx).view.clone()),
+            View::Thread(ThreadId::Channel(1)),
+            "ArrowDown/ArrowUp + Enter must open #test (Channel 1)"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn live_shrink_clamps_selection_and_empty_enter_is_noop(cx: &mut TestAppContext) {
+        let f = setup("contacts", cx);
+        let node = device(cx, &f).node_id;
+
+        // Sub-case (a): disconnect under query "send" shrinks connected actions 2 -> 0
+        // and Enter is a safe no-op.
+        press_chord(cx, &f, "k");
+        type_palette_query(cx, &f, "send");
+
+        let state = cx.update(|cx| {
+            f.shell
+                .read(cx)
+                .palette_entity()
+                .unwrap()
+                .read(cx)
+                .selection_state()
+        });
+
+        assert_eq!(state, (0, 2), "connected query 'send' must match 2 actions");
+        press_key(cx, &f, "down");
+        assert_eq!(
+            cx.update(|cx| {
+                f.shell
+                    .read(cx)
+                    .palette_entity()
+                    .unwrap()
+                    .read(cx)
+                    .selection_state()
+            }),
+            (1, 2)
+        );
+
+        f.session.send(Command::Disconnect);
+        wait_session(&f, |s| *s == ConnState::Disconnected);
+        settle(cx, f.window);
+
+        assert_eq!(
+            cx.update(|cx| {
+                f.shell
+                    .read(cx)
+                    .palette_entity()
+                    .unwrap()
+                    .read(cx)
+                    .selection_state()
+            }),
+            (0, 0),
+            "disconnect under 'send' must shrink connected actions 2 -> 0"
+        );
+
+        press_key(cx, &f, "enter");
+        assert!(
+            cx.update(|cx| f.ui.read(cx).palette_open),
+            "Enter on empty palette must be a safe no-op"
+        );
+        assert_eq!(cx.update(|cx| f.ui.read(cx).view.clone()), View::Contacts);
+        assert!(
+            !f.fake
+                .state()
+                .calls
+                .iter()
+                .any(|c| c.starts_with("send_advert:"))
+        );
+
+        // Sub-case (b): live unchanged-query shrink 2 -> 1 -> 0 while the last row is selected.
+        press_key(cx, &f, "escape");
+        f.session.send(Command::Connect);
+        wait_session(&f, |s| matches!(s, ConnState::Connected(_)));
+        settle(cx, f.window);
+
+        let make_zebra = |seed: u8, name: &str| Contact {
+            public_key: format!("{seed:02x}").repeat(32),
+            name: name.to_string(),
+            kind: ContactKind::Chat,
+            path_len: 0,
+            last_advert: 1_760_000_000,
+            lat: 0,
+            lon: 0,
+            last_modified: 1,
+        };
+        let mut contacts = cx.update(|cx| f.ui.read(cx).store.contacts(&node).unwrap());
+
+        contacts.push(make_zebra(0x71, "Zebra Alpha"));
+        contacts.push(make_zebra(0x72, "Zebra Beta"));
+        in_app(cx, &f, |ui, cx| {
+            ui.store.replace_contacts(&node, &contacts).unwrap();
+            ui.bump(cx);
+        });
+        settle(cx, f.window);
+
+        press_chord(cx, &f, "k");
+        type_palette_query(cx, &f, "zebra");
+        press_key(cx, &f, "down");
+
+        assert_eq!(
+            cx.update(|cx| {
+                f.shell
+                    .read(cx)
+                    .palette_entity()
+                    .unwrap()
+                    .read(cx)
+                    .selection_state()
+            }),
+            (1, 2),
+            "last matching row must be selected before live shrink"
+        );
+
+        // Shrink 2 -> 1 without changing the query.
+        contacts.pop();
+        in_app(cx, &f, |ui, cx| {
+            ui.store.replace_contacts(&node, &contacts).unwrap();
+            ui.bump(cx);
+        });
+        settle(cx, f.window);
+
+        assert_eq!(
+            cx.update(|cx| {
+                f.shell
+                    .read(cx)
+                    .palette_entity()
+                    .unwrap()
+                    .read(cx)
+                    .selection_state()
+            }),
+            (0, 1),
+            "live shrink 2 -> 1 must clamp selected 1 -> 0"
+        );
+
+        // Shrink 1 -> 0 without changing the query.
+        contacts.pop();
+        in_app(cx, &f, |ui, cx| {
+            ui.store.replace_contacts(&node, &contacts).unwrap();
+            ui.bump(cx);
+        });
+        settle(cx, f.window);
+
+        assert_eq!(
+            cx.update(|cx| {
+                f.shell
+                    .read(cx)
+                    .palette_entity()
+                    .unwrap()
+                    .read(cx)
+                    .selection_state()
+            }),
+            (0, 0),
+            "live shrink 1 -> 0 must clamp selected 0 -> 0"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn deferred_palette_focus_does_not_steal_after_close(cx: &mut TestAppContext) {
+        let f = setup("contacts", cx);
+
+        // Sub-case A: open then close before the deferred next-frame callback runs.
+        in_app(cx, &f, |ui, cx| ui.open_palette(cx));
+        cx.update_window(f.window, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+
+        let (old_palette, old_input_focus) = cx.update(|cx| {
+            let palette = f.shell.read(cx).palette_entity().unwrap();
+            let focus = palette.read(cx).input_focus_handle(cx);
+
+            (palette, focus)
+        });
+
+        cx.update_window(f.window, |_, window, cx| {
+            assert!(
+                !old_input_focus.is_focused(window),
+                "deferred focus callback must still be pending before next frame"
+            );
+            f.ui.update(cx, |ui, cx| ui.close_palette(cx));
+            assert!(window.simulate_next_frame(cx) > 0);
+            assert!(
+                !old_input_focus.is_focused(window),
+                "closing palette before deferred frame must not steal focus back"
+            );
+        })
+        .unwrap();
+        drop(old_palette);
+
+        // Sub-case B: palette_open flips false before layer teardown (layers.top()
+        // still holds dialog_focus), proving the palette_open/palette_gen guard itself
+        // stops focus theft.
+        in_app(cx, &f, |ui, cx| ui.open_palette(cx));
+        cx.update_window(f.window, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+
+        let input_focus = cx.update(|cx| {
+            f.shell
+                .read(cx)
+                .palette_entity()
+                .unwrap()
+                .read(cx)
+                .input_focus_handle(cx)
+        });
+
+        cx.update_window(f.window, |_, window, cx| {
+            assert!(!input_focus.is_focused(window));
+            f.ui.update(cx, |ui, _| {
+                ui.palette_open = false;
+            });
+            assert!(window.simulate_next_frame(cx) > 0);
+            assert!(
+                !input_focus.is_focused(window),
+                "deferred callback must check palette_open/palette_gen even while dialog_focus is still on LayerStack"
+            );
+        })
+        .unwrap();
+
+        // Clean up and check palette_gen mismatch too.
+        in_app(cx, &f, |ui, cx| ui.open_palette(cx));
+        cx.update_window(f.window, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+
+        let gen_input_focus = cx.update(|cx| {
+            f.shell
+                .read(cx)
+                .palette_entity()
+                .unwrap()
+                .read(cx)
+                .input_focus_handle(cx)
+        });
+
+        cx.update_window(f.window, |_, window, cx| {
+            assert!(!gen_input_focus.is_focused(window));
+            f.ui.update(cx, |ui, _| {
+                ui.palette_gen = ui.palette_gen.wrapping_add(1);
+            });
+            assert!(window.simulate_next_frame(cx) > 0);
+            assert!(
+                !gen_input_focus.is_focused(window),
+                "deferred callback must reject stale palette_gen"
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn stale_conversation_click_and_enter_are_refused_with_warning(cx: &mut TestAppContext) {
+        let f = setup("contacts", cx);
+        let node = device(cx, &f).node_id;
+
+        // Case 1: row click when channel 0's secret changed silently in SQLite before delivery.
+        press_chord(cx, &f, "k");
+        cx.update(|cx| {
+            let store = &f.ui.read(cx).store;
+            let mut channels = store.channels(&node).unwrap();
+
+            channels[0].secret = [0xAA; 16];
+            store.replace_channels(&node, &channels).unwrap();
+        });
+        raw_click(cx, f.window, ("palette-row", 0usize));
+        settle(cx, f.window);
+
+        assert!(!cx.update(|cx| f.ui.read(cx).palette_open));
+        assert_eq!(
+            cx.update(|cx| f.ui.read(cx).view.clone()),
+            View::Contacts,
+            "stale row click must refuse selection after channel secret replacement"
+        );
+        assert_eq!(
+            cx.update(|cx| f.ui.read(cx).toast.clone()).as_deref(),
+            Some("The radio changed; action cancelled")
+        );
+        assert_eq!(
+            cx.update(|cx| f.ui.read(cx).toast_tone),
+            StatusTone::Warning
+        );
+        assert!(
+            cx.update_window(f.window, |_, window, _| {
+                window.try_find("toast-warning").is_some()
+            })
+            .unwrap()
+        );
+
+        // Case 2: Enter when channel 0's secret changed silently in SQLite before delivery.
+        in_app(cx, &f, |ui, cx| {
+            ui.toast = None;
+            ui.bump(cx);
+        });
+        settle(cx, f.window);
+        press_chord(cx, &f, "k");
+        cx.update(|cx| {
+            let store = &f.ui.read(cx).store;
+            let mut channels = store.channels(&node).unwrap();
+
+            channels[0].secret = [0xBB; 16];
+            store.replace_channels(&node, &channels).unwrap();
+        });
+        press_key(cx, &f, "enter");
+
+        assert!(!cx.update(|cx| f.ui.read(cx).palette_open));
+        assert_eq!(
+            cx.update(|cx| f.ui.read(cx).view.clone()),
+            View::Contacts,
+            "stale Enter must refuse selection after channel secret replacement"
+        );
+        assert_eq!(
+            cx.update(|cx| f.ui.read(cx).toast.clone()).as_deref(),
+            Some("The radio changed; action cancelled")
+        );
+        assert!(
+            cx.update_window(f.window, |_, window, _| {
+                window.try_find("toast-warning").is_some()
+            })
+            .unwrap()
+        );
+
+        // Case 3: Enter when node switched silently before delivery.
+        in_app(cx, &f, |ui, cx| {
+            ui.toast = None;
+            ui.bump(cx);
+        });
+        settle(cx, f.window);
+        press_chord(cx, &f, "k");
+        in_app(cx, &f, |ui, _| {
+            ui.node = Some(other_node());
+        });
+        press_key(cx, &f, "enter");
+
+        assert!(!cx.update(|cx| f.ui.read(cx).palette_open));
+        assert_eq!(
+            cx.update(|cx| f.ui.read(cx).view.clone()),
+            View::Contacts,
+            "stale Enter must refuse selection after node switch"
+        );
+        assert!(
+            cx.update_window(f.window, |_, window, _| {
+                window.try_find("toast-warning").is_some()
+            })
+            .unwrap()
+        );
+
+        // Case 4: Contact row click when node switched silently before delivery.
+        in_app(cx, &f, |ui, cx| {
+            ui.node = Some(node.clone());
+            ui.toast = None;
+            ui.bump(cx);
+        });
+        settle(cx, f.window);
+        press_chord(cx, &f, "k");
+        type_palette_query(cx, &f, "Carol");
+        in_app(cx, &f, |ui, _| {
+            ui.node = Some(other_node());
+        });
+        raw_click(cx, f.window, ("palette-row", 0usize));
+        settle(cx, f.window);
+
+        assert!(!cx.update(|cx| f.ui.read(cx).palette_open));
+        assert_eq!(
+            cx.update(|cx| f.ui.read(cx).view.clone()),
+            View::Contacts,
+            "stale Contact row click must refuse selection after node switch"
+        );
+        assert!(
+            cx.update_window(f.window, |_, window, _| {
+                window.try_find("toast-warning").is_some()
+            })
+            .unwrap()
+        );
+    }
+
+    #[gpui_kit::test]
+    fn connected_action_refuses_stale_node_and_sends_guarded(cx: &mut TestAppContext) {
+        let f = setup("contacts", cx);
+        let original_node = device(cx, &f).node_id;
+
+        // Sub-case A: UI already disconnected before Enter delivers -> refuses locally with toast-warning.
+        press_chord(cx, &f, "k");
+        type_palette_query(cx, &f, "send advert");
+        in_app(cx, &f, |ui, _| {
+            ui.state = ConnState::Disconnected;
+        });
+        press_key(cx, &f, "enter");
+
+        assert!(!cx.update(|cx| f.ui.read(cx).palette_open));
+        assert_eq!(
+            cx.update(|cx| f.ui.read(cx).toast.clone()).as_deref(),
+            Some("The radio changed; action cancelled")
+        );
+        assert!(
+            cx.update_window(f.window, |_, window, _| {
+                window.try_find("toast-warning").is_some()
+            })
+            .unwrap()
+        );
+        assert!(
+            !f.fake
+                .state()
+                .calls
+                .iter()
+                .any(|c| c.starts_with("send_advert:"))
+        );
+
+        // Sub-case B: session switches to a different radio while UI still holds original_node;
+        // palette must send Command::Guarded(Guard::Node), so the session refuses it and never
+        // calls send_advert on the replacement radio.
+        in_app(cx, &f, |ui, cx| {
+            let state = ui.session.state();
+
+            ui.toast = None;
+            ui.apply_state(state, cx);
+        });
+        settle(cx, f.window);
+
+        press_chord(cx, &f, "k");
+        type_palette_query(cx, &f, "send advert");
+
+        // Switch radio behind the UI's back without pumping GPUI updates.
+        let replacement = other_node();
+
+        f.session.send(Command::Disconnect);
+        wait_session(&f, |s| *s == ConnState::Disconnected);
+        f.fake.state().device.node_id = replacement.clone();
+        f.session.send(Command::Connect);
+        wait_session(
+            &f,
+            |s| matches!(s, ConnState::Connected(d) if d.node_id == replacement),
+        );
+
+        assert_eq!(
+            cx.update(|cx| f.ui.read(cx).connected_node()).as_deref(),
+            Some(original_node.as_str()),
+            "UI must still hold the original node before Enter fires"
+        );
+
+        press_key(cx, &f, "enter");
+
+        assert!(
+            !f.fake
+                .state()
+                .calls
+                .iter()
+                .any(|c| c.starts_with("send_advert:")),
+            "guarded Send advert must be refused by session after radio switch: {:?}",
+            f.fake.state().calls
+        );
+        assert_eq!(
+            cx.update(|cx| f.ui.read(cx).toast.clone()).as_deref(),
+            Some("The radio changed; action cancelled")
+        );
+
+        // Sub-case C: happy path while connected to the matching node sends the advert.
+        press_chord(cx, &f, "k");
+        type_palette_query(cx, &f, "send advert");
+        press_key(cx, &f, "enter");
+
+        assert!(
+            f.fake
+                .state()
+                .calls
+                .iter()
+                .any(|c| c == "send_advert:false"),
+            "connected Send advert must execute when node matches: {:?}",
+            f.fake.state().calls
+        );
+    }
+
+    #[gpui_kit::test]
+    fn single_snapshot_cache_and_burst_store_changed_coalescing(cx: &mut TestAppContext) {
+        let f = setup("contacts", cx);
+        let node = device(cx, &f).node_id;
+
+        // Single Store::snapshot populates threads, channels, device, and unread_total in 1 refresh.
+        let (revs_before, refreshes_before) = cx.update(|cx| {
+            let ui = f.ui.read(cx);
+
+            (ui.store_revisions(), ui.cache_refreshes())
+        });
+
+        in_app(cx, &f, |ui, cx| {
+            ui.store
+                .insert_message(&node, &incoming("snapshot check"))
+                .unwrap();
+            ui.bump(cx);
+        });
+
+        let (revs_after, refreshes_after, snap_unread, cached_unread) = cx.update(|cx| {
+            let ui = f.ui.read(cx);
+            let _threads = ui.cached_threads();
+            let _channels = ui.cached_channels();
+            let _device = ui.cached_device();
+            let cached_unread = ui.cached_unread_total();
+            let snap_unread = ui.store.snapshot(&node).unwrap().unread_total;
+
+            (
+                ui.store_revisions(),
+                ui.cache_refreshes(),
+                snap_unread,
+                cached_unread,
+            )
+        });
+
+        assert_eq!(cached_unread, snap_unread);
+        assert_eq!(
+            refreshes_after - refreshes_before,
+            1,
+            "all cached accessors for a revision must share a single Store::snapshot refresh"
+        );
+        assert!(revs_after.message_inserts > revs_before.message_inserts);
+
+        settle(cx, f.window);
+
+        // Burst coalescing: queue 5 incoming messages on the fake radio and wait for the
+        // tokio session actor to persist all 5 without pumping GPUI, then settle once.
+        let (rev_before_burst, refreshes_before_burst) = cx.update(|cx| {
+            let ui = f.ui.read(cx);
+
+            (ui.revision, ui.cache_refreshes())
+        });
+
+        for i in 0..5 {
+            let marker = format!("burst-coalesce-{i}");
+
+            f.fake.push_incoming(IncomingMessage {
+                thread: ThreadId::Channel(0),
+                sender: Some("Alice".into()),
+                text: marker.clone(),
+                sender_ts: fresh_ts(),
+                path_len: None,
+                snr: None,
+            });
+
+            // Wait for the session actor to persist this message and emit its own
+            // Update::StoreChanged before pushing the next one, without pumping GPUI
+            // so all 5 StoreChanged events accumulate in the broadcast buffer.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+
+            loop {
+                let done = cx.update(|cx| {
+                    !f.ui
+                        .read(cx)
+                        .store
+                        .search(&node, &marker, 1)
+                        .unwrap()
+                        .is_empty()
+                });
+
+                if done {
+                    break;
+                }
+
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "session did not store {marker} in time"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+
+        settle(cx, f.window);
+
+        let (rev_after_burst, refreshes_after_burst) = cx.update(|cx| {
+            let ui = f.ui.read(cx);
+
+            (ui.revision, ui.cache_refreshes())
+        });
+
+        assert_eq!(
+            rev_after_burst - rev_before_burst,
+            1,
+            "5 buffered Update::StoreChanged must coalesce into 1 revision bump"
+        );
+        assert_eq!(
+            refreshes_after_burst - refreshes_before_burst,
+            1,
+            "coalesced burst must trigger only 1 Store::snapshot refresh"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn status_tone_toast_markers_and_backward_compat_text(cx: &mut TestAppContext) {
+        let f = setup("contacts", cx);
+
+        in_app(cx, &f, |ui, cx| ui.copy("hello", cx));
+        settle(cx, f.window);
+        assert_eq!(
+            cx.update(|cx| f.ui.read(cx).toast.clone()).as_deref(),
+            Some("Copied")
+        );
+        assert_eq!(
+            cx.update(|cx| f.ui.read(cx).toast_tone),
+            StatusTone::Success
+        );
+        assert!(
+            cx.update_window(f.window, |_, window, _| {
+                window.try_find("toast-success").is_some()
+            })
+            .unwrap(),
+            "copy() must render toast-success"
+        );
+
+        in_app(cx, &f, |ui, cx| ui.show_cancelled(cx));
+        settle(cx, f.window);
+        assert_eq!(
+            cx.update(|cx| f.ui.read(cx).toast.clone()).as_deref(),
+            Some("The radio changed; action cancelled")
+        );
+        assert_eq!(
+            cx.update(|cx| f.ui.read(cx).toast_tone),
+            StatusTone::Warning
+        );
+        assert!(
+            cx.update_window(f.window, |_, window, _| {
+                window.try_find("toast-warning").is_some()
+            })
+            .unwrap(),
+            "show_cancelled() must render toast-warning"
+        );
+
+        in_app(cx, &f, |ui, cx| {
+            ui.report(
+                "Could not save",
+                &hedgerow_core::Error::Invalid("bad input".into()),
+                cx,
+            );
+        });
+        settle(cx, f.window);
+        assert_eq!(
+            cx.update(|cx| f.ui.read(cx).toast.clone()).as_deref(),
+            Some("Could not save: invalid: bad input")
+        );
+        assert_eq!(cx.update(|cx| f.ui.read(cx).toast_tone), StatusTone::Error);
+        assert!(
+            cx.update_window(f.window, |_, window, _| {
+                window.try_find("toast-error").is_some()
+            })
+            .unwrap(),
+            "report() must render toast-error"
+        );
+
+        in_app(cx, &f, |ui, cx| ui.show_toast("Heads up".into(), cx));
+        settle(cx, f.window);
+        assert_eq!(
+            cx.update(|cx| f.ui.read(cx).toast.clone()).as_deref(),
+            Some("Heads up")
+        );
+        assert_eq!(cx.update(|cx| f.ui.read(cx).toast_tone), StatusTone::Info);
+        assert!(
+            cx.update_window(f.window, |_, window, _| {
+                window.try_find("toast-info").is_some()
+            })
+            .unwrap(),
+            "show_toast() must render toast-info"
+        );
+    }
+}

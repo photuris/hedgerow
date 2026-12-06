@@ -2,15 +2,16 @@
 //! configuration shared with `main`.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gpui_kit::{
-    AppContext as _, ClipboardItem, Context, Entity, FocusHandle, InteractiveElement as _,
-    IntoElement, KeyBinding, ParentElement as _, Render, Styled as _, Subscription, Task,
-    TestSupportExt as _, Window,
+    AppContext as _, ClipboardItem, Context, Entity, FocusHandle, FontWeight,
+    InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _, Render, Styled as _,
+    Subscription, Task, TestSupportExt as _, Window,
+    assets::IconName as AssetIconName,
     component::{
         ActiveTheme as _, IconName, Sizable as _,
         button::{Button, ButtonVariants as _},
@@ -21,12 +22,15 @@ use gpui_kit::{
     px,
 };
 use hedgerow_core::config::Config;
-use hedgerow_core::model::{Channel, Contact, DeviceInfo, NotifyMode, ThreadId, ThreadSummary};
+use hedgerow_core::model::{
+    Channel, Contact, DeviceInfo, Message, NotifyMode, StoreRevisionsSnapshot, ThreadId,
+    ThreadSummary,
+};
 use hedgerow_core::radio::FakeRadio;
 use hedgerow_core::session::{Command, ConnState, Connector, Guard, Session, Update};
 use hedgerow_core::store::Store;
 use hedgerow_core::text;
-use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::broadcast::error::{RecvError, TryRecvError};
 use tokio::sync::mpsc::unbounded_channel;
 
 use crate::format;
@@ -37,9 +41,11 @@ use crate::views::{
     chat::Chat,
     contacts::{Contacts, ExportDialog},
     layers::LayerStack,
+    palette::Palette,
     search::Search,
     settings::Settings,
     sidebar::Sidebar,
+    toast::StatusTone,
 };
 
 /// How long a toast stays up.
@@ -60,6 +66,9 @@ const MAIN_MIN: u32 = 360;
 /// Fewest characters of a search that show results.
 pub const MIN_SEARCH_CHARS: usize = 2;
 
+/// Maximum number of conversations retained in [`Ui`]'s bounded chat LRU cache.
+const CHAT_CACHE_CAPACITY: usize = 8;
+
 gpui_kit::actions!(
     hedgerow,
     [
@@ -69,6 +78,8 @@ gpui_kit::actions!(
         FocusSearch,
         /// Open Settings.
         OpenSettings,
+        /// Open the command palette.
+        OpenPalette,
         /// Close the topmost layer or view.
         Close,
         /// Select the next visible conversation in sidebar order.
@@ -120,6 +131,11 @@ pub fn key_bindings() -> Vec<KeyBinding> {
     } else {
         "ctrl-,"
     };
+    let palette = if cfg!(target_os = "macos") {
+        "cmd-k"
+    } else {
+        "ctrl-k"
+    };
     let global = Some("(Shell || (Shell > Input)) && !Modal");
     let digits: [&'static str; 9] = if cfg!(target_os = "macos") {
         [
@@ -154,6 +170,7 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new(digits[6], SelectThread7, global),
         KeyBinding::new(digits[7], SelectThread8, global),
         KeyBinding::new(digits[8], SelectThread9, global),
+        KeyBinding::new(palette, OpenPalette, global),
     ]
 }
 
@@ -469,6 +486,135 @@ pub fn now_secs() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
 
+/// Cached header metadata for a conversation view.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(
+    dead_code,
+    reason = "shared chat cache header metadata for thread switch reuse"
+)]
+pub(crate) struct ChatCacheHeader {
+    /// Conversation title.
+    pub title: String,
+    /// Optional subtitle or channel metadata line.
+    pub detail: Option<String>,
+    /// Channel slot index when the thread is a channel.
+    pub channel_slot: Option<u8>,
+    /// Channel kind label when the thread is a channel.
+    pub channel_kind: Option<&'static str>,
+}
+
+/// Cached message window and domain revision watermarks for one conversation.
+#[derive(Clone, Debug, PartialEq)]
+#[allow(
+    dead_code,
+    reason = "shared chat cache entry for bounded thread switch reuse"
+)]
+pub(crate) struct ChatCacheEntry {
+    /// Cached messages in display order.
+    pub messages: Arc<Vec<Message>>,
+    /// Whether older messages exist before `messages`.
+    pub has_older: bool,
+    /// Store `message_inserts` revision when this entry was populated.
+    pub message_inserts_rev: u64,
+    /// Store `message_statuses` revision when this entry was populated.
+    pub message_statuses_rev: u64,
+    /// Store `channels` revision when this entry was populated.
+    pub channels_rev: u64,
+    /// Message limit used to populate this entry.
+    pub limit: u32,
+    /// Cached header paired with its domain revision (`channels_rev` or `contacts_rev`).
+    pub header: Option<(ChatCacheHeader, u64)>,
+}
+
+/// Coalesced batch of session broadcast updates drained in a single wake.
+#[derive(Default)]
+struct UpdateBatch {
+    /// Latest connection state received, if not superseded by a lag resync.
+    state: Option<ConnState>,
+    /// Whether a broadcast lag occurred and the authoritative session state must be read.
+    sync_state: bool,
+    /// Whether at least one store mutation notification arrived.
+    store_changed: bool,
+    /// Latest informational notice text to show in a toast.
+    notice: Option<String>,
+    /// Latest exported contact card URI.
+    exported: Option<String>,
+}
+
+impl UpdateBatch {
+    /// Folds one broadcast result into the batch; returns `false` when the
+    /// channel is closed.
+    fn push(&mut self, item: Result<Update, RecvError>) -> bool {
+        match item {
+            Ok(Update::State(state)) => {
+                if !self.sync_state {
+                    self.state = Some(state);
+                }
+                true
+            }
+            Ok(Update::StoreChanged) => {
+                self.store_changed = true;
+                true
+            }
+            Ok(Update::Received { .. }) => true,
+            Ok(Update::Notice(text)) => {
+                self.notice = Some(text);
+                true
+            }
+            Ok(Update::Exported(uri)) => {
+                self.exported = Some(uri);
+                true
+            }
+            Err(RecvError::Lagged(_)) => {
+                self.sync_state = true;
+                self.state = None;
+                self.store_changed = true;
+                true
+            }
+            Err(RecvError::Closed) => false,
+        }
+    }
+
+    /// Whether this batch contains any UI-visible update.
+    fn is_empty(&self) -> bool {
+        self.state.is_none()
+            && !self.sync_state
+            && !self.store_changed
+            && self.notice.is_none()
+            && self.exported.is_none()
+    }
+}
+
+/// Drains `first` and any immediately buffered broadcast messages into one
+/// [`UpdateBatch`], returning `(batch, closed)`.
+fn drain_update_batch(
+    updates: &mut tokio::sync::broadcast::Receiver<Update>,
+    first: Result<Update, RecvError>,
+) -> (UpdateBatch, bool) {
+    let mut batch = UpdateBatch::default();
+    let mut closed = !batch.push(first);
+
+    if !closed {
+        loop {
+            match updates.try_recv() {
+                Ok(update) => {
+                    batch.push(Ok(update));
+                }
+                Err(TryRecvError::Lagged(n)) => {
+                    batch.push(Err(RecvError::Lagged(n)));
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Closed) => {
+                    closed = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    (batch, closed)
+}
+
 /// Revision-keyed read snapshot of the store for render paths.
 #[derive(Default)]
 struct StoreCache {
@@ -559,6 +705,13 @@ pub struct Ui {
     pub view: View,
     /// The toast text, if any.
     pub toast: Option<String>,
+    /// Visual outcome severity of the active toast.
+    pub toast_tone: StatusTone,
+    /// Whether the command palette overlay is open.
+    pub palette_open: bool,
+    /// Monotonic generation incremented on every command palette open so
+    /// deferred callbacks and clicks from earlier openings are rejected.
+    pub(crate) palette_gen: u64,
     /// Current time, refreshed every [`CLOCK_TICK_SECS`].
     pub now: i64,
     /// The contact card to show in the export dialog, if any.
@@ -590,6 +743,8 @@ pub struct Ui {
     before_settings: Option<View>,
     /// Revision-keyed cache for render-time store reads.
     cache: RefCell<StoreCache>,
+    /// Bounded LRU cache of recently opened chat histories keyed by [`ChatTarget::key`].
+    chat_cache: RefCell<VecDeque<(String, ChatCacheEntry)>>,
     /// Per-thread composer drafts keyed by [`ChatTarget::key`].
     drafts: HashMap<String, String>,
     /// Instance-scoped one-shot gate for deterministic async search tests.
@@ -637,6 +792,9 @@ impl Ui {
             revision: 0,
             view,
             toast: None,
+            toast_tone: StatusTone::Info,
+            palette_open: false,
+            palette_gen: 0,
             now: now_secs(),
             exported: None,
             sidebar_open: true,
@@ -652,6 +810,7 @@ impl Ui {
             before_search: None,
             before_settings: None,
             cache: RefCell::new(StoreCache::default()),
+            chat_cache: RefCell::new(VecDeque::with_capacity(CHAT_CACHE_CAPACITY)),
             drafts: HashMap::new(),
             #[cfg(test)]
             search_gate: RefCell::new(None),
@@ -660,8 +819,9 @@ impl Ui {
         }
     }
 
-    /// Populates the revision-keyed store cache if `(self.node, self.revision)`
-    /// differs from the cached key.
+    /// Populates the revision-keyed store cache from a single consistent
+    /// [`Store::snapshot`] read if `(self.node, self.revision)` differs from
+    /// the cached key.
     fn ensure_cache(&self) {
         let want = (self.node.clone(), self.revision);
 
@@ -670,32 +830,19 @@ impl Ui {
         }
 
         let (threads, channels, stored_device, unread_total, queried) = match &self.node {
-            Some(node) => {
-                let threads = self.store.threads(node).unwrap_or_else(|e| {
-                    tracing::warn!("list threads: {e}");
-                    Vec::new()
-                });
-                let channels = self.store.channels(node).unwrap_or_else(|e| {
-                    tracing::warn!("list channels: {e}");
-                    Vec::new()
-                });
-                let stored_device = self.store.device(node).unwrap_or_else(|e| {
-                    tracing::warn!("read device: {e}");
-                    None
-                });
-                let unread_total = self.store.unread_total(node).unwrap_or_else(|e| {
-                    tracing::warn!("unread total: {e}");
-                    0
-                });
-
-                (
-                    Arc::new(threads),
-                    Arc::new(channels),
-                    stored_device,
-                    unread_total,
+            Some(node) => match self.store.snapshot(node) {
+                Ok(snap) => (
+                    Arc::new(snap.threads),
+                    Arc::new(snap.channels),
+                    snap.device,
+                    snap.unread_total,
                     true,
-                )
-            }
+                ),
+                Err(e) => {
+                    tracing::warn!("store snapshot: {e}");
+                    (Arc::new(Vec::new()), Arc::new(Vec::new()), None, 0, true)
+                }
+            },
             None => (Arc::new(Vec::new()), Arc::new(Vec::new()), None, 0, false),
         };
 
@@ -711,6 +858,15 @@ impl Ui {
         if queried {
             cache.refreshes += 1;
         }
+    }
+
+    /// Current per-domain monotonic revision snapshot from the underlying store.
+    #[allow(
+        dead_code,
+        reason = "domain revision snapshot accessor for pane caches"
+    )]
+    pub fn store_revisions(&self) -> StoreRevisionsSnapshot {
+        self.store.revisions()
     }
 
     /// Cached thread summaries for the current `(node, revision)`.
@@ -743,7 +899,6 @@ impl Ui {
     }
 
     /// Lazily cached contacts for the current `(node, revision)`.
-    #[allow(dead_code, reason = "consumed by Contacts virtualization in Task 004")]
     pub fn cached_contacts(&self) -> Arc<Vec<Contact>> {
         self.ensure_cache();
 
@@ -768,6 +923,37 @@ impl Ui {
     /// current `(node, revision)`.
     pub(crate) fn cached_chat_target(&self, thread: ThreadId) -> ChatTarget {
         ChatTarget::in_channels(&self.cached_channels(), self.node.clone(), thread)
+    }
+
+    /// Returns the cached chat entry for `key`, promoting hits to the MRU front.
+    #[allow(dead_code, reason = "bounded chat LRU lookup for thread switch reuse")]
+    pub(crate) fn cached_chat(&self, key: &str) -> Option<ChatCacheEntry> {
+        let mut cache = self.chat_cache.borrow_mut();
+        let pos = cache.iter().position(|(k, _)| k == key)?;
+        let (k, entry) = cache.remove(pos)?;
+        let out = entry.clone();
+
+        cache.push_front((k, entry));
+
+        Some(out)
+    }
+
+    /// Inserts or updates the cached chat entry for `key` at the MRU front,
+    /// evicting the least-recently-used entry when capacity exceeds
+    /// [`CHAT_CACHE_CAPACITY`].
+    #[allow(dead_code, reason = "bounded chat LRU insert for thread switch reuse")]
+    pub(crate) fn put_chat(&self, key: String, entry: ChatCacheEntry) {
+        let mut cache = self.chat_cache.borrow_mut();
+
+        if let Some(pos) = cache.iter().position(|(k, _)| k == &key) {
+            cache.remove(pos);
+        }
+
+        cache.push_front((key, entry));
+
+        while cache.len() > CHAT_CACHE_CAPACITY {
+            cache.pop_back();
+        }
     }
 
     /// Returns the saved composer draft for `key`, or an empty string if none.
@@ -828,13 +1014,13 @@ impl Ui {
         cx.notify();
     }
 
-    /// Shows `text` for [`TOAST_SECS`].
-    pub fn show_toast(&mut self, text: String, cx: &mut Context<Ui>) {
+    /// Arms `text` with `tone` for [`TOAST_SECS`] without notifying observers.
+    fn arm_toast(&mut self, text: String, tone: StatusTone, cx: &mut Context<Ui>) {
         self.toast_seq += 1;
         let id = self.toast_seq;
 
         self.toast = Some(text);
-        cx.notify();
+        self.toast_tone = tone;
 
         self.toast_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor()
@@ -850,22 +1036,57 @@ impl Ui {
         }));
     }
 
+    /// Shows `text` with visual severity `tone` for [`TOAST_SECS`].
+    pub fn show_toast_toned(&mut self, text: String, tone: StatusTone, cx: &mut Context<Ui>) {
+        self.arm_toast(text, tone, cx);
+        cx.notify();
+    }
+
+    /// Shows `text` with [`StatusTone::Info`] for [`TOAST_SECS`].
+    pub fn show_toast(&mut self, text: String, cx: &mut Context<Ui>) {
+        self.show_toast_toned(text, StatusTone::Info, cx);
+    }
+
+    /// Opens the command palette and advances its opening generation.
+    pub fn open_palette(&mut self, cx: &mut Context<Ui>) {
+        self.palette_open = true;
+        self.palette_gen = self.palette_gen.wrapping_add(1);
+        cx.notify();
+    }
+
+    /// Closes the command palette.
+    pub fn close_palette(&mut self, cx: &mut Context<Ui>) {
+        if self.palette_open {
+            self.palette_open = false;
+            cx.notify();
+        }
+    }
+
     /// Tells the user that a confirmed action was dropped because the radio
     /// it was meant for is gone or its state no longer matches.
     pub fn show_cancelled(&mut self, cx: &mut Context<Ui>) {
-        self.show_toast("The radio changed; action cancelled".to_string(), cx);
+        self.show_toast_toned(
+            "The radio changed; action cancelled".to_string(),
+            StatusTone::Warning,
+            cx,
+        );
     }
 
     /// Puts `text` on the system clipboard and announces it in a toast.
     pub fn copy(&mut self, text: &str, cx: &mut Context<Ui>) {
         cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
-        self.show_toast("Copied".to_string(), cx);
+        self.show_toast_toned("Copied".to_string(), StatusTone::Success, cx);
     }
 
     /// Logs a failed store write and tells the user.
-    fn report(&mut self, what: &str, error: &hedgerow_core::Error, cx: &mut Context<Ui>) {
+    pub(crate) fn report(
+        &mut self,
+        what: &str,
+        error: &hedgerow_core::Error,
+        cx: &mut Context<Ui>,
+    ) {
         tracing::warn!("{what}: {error}");
-        self.show_toast(format!("{what}: {error}"), cx);
+        self.show_toast_toned(format!("{what}: {error}"), StatusTone::Error, cx);
     }
 
     /// Takes the state from the session (the authority) and recomputes the node.
@@ -880,7 +1101,35 @@ impl Ui {
         cx.notify();
     }
 
-    /// Consumes session updates in a foreground task until the session stops.
+    /// Applies one coalesced [`UpdateBatch`] with a single `cx.notify()`.
+    fn apply_update_batch(&mut self, batch: UpdateBatch, cx: &mut Context<Ui>) {
+        if batch.sync_state {
+            let state = self.session.state();
+
+            self.node = node_for(&state, &self.store);
+            self.state = state;
+        } else if let Some(state) = batch.state {
+            self.node = node_for(&state, &self.store);
+            self.state = state;
+        }
+
+        if batch.store_changed {
+            self.revision += 1;
+        }
+
+        if let Some(uri) = batch.exported {
+            self.exported = Some(uri);
+        }
+
+        if let Some(text) = batch.notice {
+            self.arm_toast(text, StatusTone::Info, cx);
+        }
+
+        cx.notify();
+    }
+
+    /// Consumes session updates in a foreground task until the session stops,
+    /// coalescing any immediately buffered burst into a single UI update.
     pub(crate) fn run_updates(&mut self, cx: &mut Context<Ui>) {
         // Subscribe first, then read the state: nothing sent in between is lost.
         let mut updates = self.session.subscribe();
@@ -890,50 +1139,19 @@ impl Ui {
 
         self.updates_task = Some(cx.spawn(async move |this, cx| {
             loop {
-                match updates.recv().await {
-                    Ok(Update::State(state)) => {
-                        if this
-                            .update(cx, |this, cx| this.apply_state(state, cx))
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                    Ok(Update::StoreChanged) => {
-                        if this.update(cx, |this, cx| this.bump(cx)).is_err() {
-                            break;
-                        }
-                    }
-                    Ok(Update::Received { .. }) => {}
-                    Ok(Update::Notice(text)) => {
-                        if this
-                            .update(cx, |this, cx| this.show_toast(text, cx))
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                    Ok(Update::Exported(uri)) => {
-                        let ok = this.update(cx, |this, cx| {
-                            this.exported = Some(uri);
-                            cx.notify();
-                        });
+                let first = updates.recv().await;
+                let (batch, closed) = drain_update_batch(&mut updates, first);
 
-                        if ok.is_err() {
-                            break;
-                        }
-                    }
-                    Err(RecvError::Lagged(_)) => {
-                        let ok = this.update(cx, |this, cx| {
-                            this.sync_state(cx);
-                            this.bump(cx);
-                        });
+                if !batch.is_empty()
+                    && this
+                        .update(cx, |this, cx| this.apply_update_batch(batch, cx))
+                        .is_err()
+                {
+                    break;
+                }
 
-                        if ok.is_err() {
-                            break;
-                        }
-                    }
-                    Err(RecvError::Closed) => break,
+                if closed {
+                    break;
                 }
             }
         }));
@@ -1296,6 +1514,9 @@ pub struct Shell {
     search: Option<Entity<Search>>,
     /// Contact card export dialog, mounted while [`Ui::exported`] is `Some`.
     export_dialog: Option<Entity<ExportDialog>>,
+    /// Command palette overlay, mounted while [`Ui::palette_open`] is `true`
+    /// and dropped on close so filter state starts fresh.
+    palette: Option<Entity<Palette>>,
     /// Resizable split state shared with `h_resizable`.
     resizable: Entity<ResizableState>,
     /// Whether `resizable.is_resizing()` was true on the last notification.
@@ -1379,6 +1600,20 @@ impl Shell {
             ui.read(cx).exported.clone().map(|uri| {
                 cx.new(|cx| ExportDialog::new(ui.clone(), layers.clone(), uri, window, cx))
             });
+        let palette = ui.read(cx).palette_open.then(|| {
+            let opening_gen = ui.read(cx).palette_gen;
+
+            cx.new(|cx| {
+                Palette::new(
+                    ui.clone(),
+                    layers.clone(),
+                    focus_handle.clone(),
+                    opening_gen,
+                    window,
+                    cx,
+                )
+            })
+        });
 
         let observe_ui = cx.observe_in(&ui, window, |this, ui, window, cx| {
             if ui.read(cx).raise_window {
@@ -1394,6 +1629,7 @@ impl Shell {
             this.sync_settings(window, cx);
             this.sync_search(cx);
             this.sync_export(window, cx);
+            this.sync_palette(window, cx);
             cx.notify();
         });
         let observe_resizable = cx.observe(&resizable, |this, resizable, cx| {
@@ -1526,6 +1762,7 @@ impl Shell {
             settings,
             search,
             export_dialog,
+            palette,
             resizable,
             was_resizing: false,
             layers,
@@ -1685,6 +1922,49 @@ impl Shell {
         }
     }
 
+    /// Keeps `self.palette` mounted while [`Ui::palette_open`] is `true`,
+    /// dropping it on close so filter state starts fresh on reopen.
+    fn sync_palette(&mut self, window: &mut Window, cx: &mut Context<Shell>) {
+        let (open, opening_gen) = {
+            let ui = self.ui.read(cx);
+
+            (ui.palette_open, ui.palette_gen)
+        };
+
+        if open {
+            let needs_remount = self
+                .palette
+                .as_ref()
+                .is_none_or(|p| p.read(cx).opening_gen() != opening_gen);
+
+            if needs_remount {
+                if let Some(old) = self.palette.take() {
+                    old.read(cx).clear_layers();
+                }
+
+                self.palette = Some(cx.new(|cx| {
+                    Palette::new(
+                        self.ui.clone(),
+                        self.layers.clone(),
+                        self.focus_handle.clone(),
+                        opening_gen,
+                        window,
+                        cx,
+                    )
+                }));
+            }
+        } else if let Some(old) = self.palette.take() {
+            old.read(cx).clear_layers();
+            self.layers.apply_net(&self.focus_handle, window, cx);
+        }
+    }
+
+    /// Returns a handle to the mounted [`Palette`] entity when open, for tests.
+    #[cfg(test)]
+    pub(crate) fn palette_entity(&self) -> Option<Entity<Palette>> {
+        self.palette.clone()
+    }
+
     /// Returns a handle to the shell's [`Ui`] state entity.
     #[cfg(test)]
     pub fn ui(&self) -> &Entity<Ui> {
@@ -1785,6 +2065,7 @@ impl Render for Shell {
         self.sync_settings(window, cx);
         self.sync_search(cx);
         self.sync_export(window, cx);
+        self.sync_palette(window, cx);
 
         let (view, node, opened_is_none, unread, sidebar_open, sidebar_width) = {
             let ui = self.ui.read(cx);
@@ -1844,16 +2125,66 @@ impl Render for Shell {
         let ui_resize = self.ui.clone();
         let shell_entity = cx.entity().clone();
         let main_content = match &view {
-            View::None => div()
-                .flex_1()
-                .min_w_0()
-                .min_h_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_color(muted)
-                .child(views::text("Select a conversation"))
-                .into_any_element(),
+            View::None => {
+                let circle = format::pill_colors(theme.primary, bg);
+                let hint = |chord: String, label: &'static str| {
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(views::kbd_badge(chord, cx))
+                        .child(views::text(label))
+                };
+
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .p(views::GUTTER)
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .w(px(52.))
+                            .h(px(52.))
+                            .rounded_full()
+                            .bg(circle.bg)
+                            .border_1()
+                            .border_color(circle.border)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                views::extra_icon(AssetIconName::RadioTower)
+                                    .with_size(px(24.))
+                                    .text_color(circle.fg),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(views::TEXT_TITLE)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(fg)
+                            .child(views::text("Select a conversation")),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(14.))
+                            .text_size(views::TEXT_CAPTION)
+                            .text_color(muted)
+                            .child(hint(format::chord("K"), "Quick switcher"))
+                            .child(hint(format::chord("F"), "Search"))
+                            .child(hint("Alt+↑↓".to_string(), "Switch thread")),
+                    )
+                    .into_any_element()
+            }
             View::Search(_) => self.search.clone().map_or_else(
                 || div().flex_1().min_w_0().min_h_0().into_any_element(),
                 IntoElement::into_any_element,
@@ -1961,6 +2292,9 @@ impl Render for Shell {
                 this.ui
                     .update(cx, |ui, cx| ui.run_shortcut(Shortcut::OpenSettings, cx));
             }))
+            .on_action(cx.listener(|this, _: &OpenPalette, _, cx| {
+                this.ui.update(cx, |ui, cx| ui.open_palette(cx));
+            }))
             .on_action(cx.listener(|this, _: &Close, _, cx| {
                 if matches!(this.ui.read(cx).view, View::Settings(_)) {
                     this.ui.update(cx, |ui, cx| ui.close_settings(cx));
@@ -2029,6 +2363,7 @@ impl Render for Shell {
             })
             .child(div().flex_1().min_w_0().min_h_0().w_full().child(panes))
             .when_some(self.export_dialog.clone(), |d, dialog| d.child(dialog))
+            .when_some(self.palette.clone(), |d, palette| d.child(palette))
             .when_some(toast, |d, t| d.child(t))
     }
 }
@@ -2241,7 +2576,7 @@ mod tests {
         fn should_bind_the_three_chords() {
             let bindings = super::super::key_bindings();
 
-            assert_eq!(bindings.len(), 17);
+            assert_eq!(bindings.len(), 18);
 
             let os = host_os();
             let toggle_pred = Rc::new(
@@ -2287,7 +2622,7 @@ mod tests {
 
             type ActionCheck = fn(&dyn gpui_kit::Action) -> bool;
 
-            let nav_cases: [(usize, &str, ActionCheck); 13] = [
+            let nav_cases: [(usize, &str, ActionCheck); 14] = [
                 (4, "alt-down", |a| a.as_any().is::<NextThread>()),
                 (5, "alt-up", |a| a.as_any().is::<PrevThread>()),
                 (6, "alt-shift-down", |a| a.as_any().is::<NextUnreadThread>()),
@@ -2301,6 +2636,7 @@ mod tests {
                 (14, "secondary-7", |a| a.as_any().is::<SelectThread7>()),
                 (15, "secondary-8", |a| a.as_any().is::<SelectThread8>()),
                 (16, "secondary-9", |a| a.as_any().is::<SelectThread9>()),
+                (17, "secondary-k", |a| a.as_any().is::<OpenPalette>()),
             ];
 
             for (idx, chord, is_action) in nav_cases {
@@ -2535,6 +2871,107 @@ mod tests {
             assert_eq!(nth_thread(&threads, 1), Some(contact("a1")));
             assert_eq!(nth_thread(&threads, 2), Some(contact("c3")));
             assert_eq!(nth_thread(&threads, 3), None);
+        }
+    }
+
+    mod palette_and_perf_shell {
+        use super::*;
+
+        fn sample_entry(limit: u32) -> ChatCacheEntry {
+            ChatCacheEntry {
+                messages: Arc::new(Vec::new()),
+                has_older: false,
+                message_inserts_rev: 1,
+                message_statuses_rev: 2,
+                channels_rev: 3,
+                limit,
+                header: Some((
+                    ChatCacheHeader {
+                        title: format!("Title {limit}"),
+                        detail: None,
+                        channel_slot: Some(0),
+                        channel_kind: Some("Public"),
+                    },
+                    3,
+                )),
+            }
+        }
+
+        #[test]
+        fn chat_cache_lru_promotes_updates_in_place_and_evicts_at_capacity() {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .unwrap();
+            let boot = Boot {
+                store: Store::open_memory().unwrap(),
+                config: Config::default(),
+                fake: Some(fixtures::demo_radio()),
+                hooks: Hooks::default(),
+                runtime: runtime.handle().clone(),
+                theme: None,
+            };
+            let ui = Ui::new(&boot);
+
+            // Empty key works safely and updates in place without duplicating.
+            ui.put_chat(String::new(), sample_entry(10));
+            ui.put_chat(String::new(), sample_entry(20));
+            assert_eq!(ui.chat_cache.borrow().len(), 1);
+            assert_eq!(ui.cached_chat("").unwrap().limit, 20);
+
+            // Fill to capacity (8 entries total: "" + k1..=k7).
+            for i in 1..=7 {
+                ui.put_chat(format!("k{i}"), sample_entry(i));
+            }
+
+            assert_eq!(ui.chat_cache.borrow().len(), CHAT_CACHE_CAPACITY);
+
+            // Accessing "" promotes it to MRU so k1 becomes the LRU victim.
+            assert_eq!(ui.cached_chat("").unwrap().limit, 20);
+
+            // Updating an existing key in place keeps length at 8 and updates value.
+            ui.put_chat("k2".to_string(), sample_entry(200));
+            assert_eq!(ui.chat_cache.borrow().len(), CHAT_CACHE_CAPACITY);
+            assert_eq!(ui.cached_chat("k2").unwrap().limit, 200);
+
+            // 9th distinct key evicts the LRU entry ("k1"), never exceeding capacity 8.
+            ui.put_chat("k8".to_string(), sample_entry(8));
+            assert_eq!(ui.chat_cache.borrow().len(), CHAT_CACHE_CAPACITY);
+            assert!(
+                ui.cached_chat("k1").is_none(),
+                "LRU entry k1 must be evicted on 9th distinct insert"
+            );
+            assert!(
+                ui.cached_chat("").is_some(),
+                "promoted empty key must survive"
+            );
+            assert_eq!(ui.cached_chat("k8").unwrap().limit, 8);
+        }
+
+        #[test]
+        fn drain_update_batch_coalesces_burst_updates() {
+            let (tx, mut rx) = tokio::sync::broadcast::channel(32);
+
+            tx.send(Update::StoreChanged).unwrap();
+            tx.send(Update::StoreChanged).unwrap();
+            tx.send(Update::State(ConnState::Connecting)).unwrap();
+            tx.send(Update::StoreChanged).unwrap();
+            tx.send(Update::Notice("first".into())).unwrap();
+            tx.send(Update::State(ConnState::Disconnected)).unwrap();
+            tx.send(Update::Notice("second".into())).unwrap();
+
+            let first = rx.try_recv().map_err(|_| RecvError::Closed);
+            let (batch, closed) = drain_update_batch(&mut rx, first);
+
+            assert!(!closed);
+            assert!(batch.store_changed);
+            assert_eq!(batch.state, Some(ConnState::Disconnected));
+            assert_eq!(batch.notice.as_deref(), Some("second"));
+            assert!(
+                matches!(rx.try_recv(), Err(TryRecvError::Empty)),
+                "burst must be completely drained in one batch"
+            );
         }
     }
 }

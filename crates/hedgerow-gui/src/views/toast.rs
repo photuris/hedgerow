@@ -13,10 +13,6 @@ use crate::views;
 
 /// Visual outcome severity for a transient toast notice.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[allow(
-    dead_code,
-    reason = "tone variants constructed by session and command callers"
-)]
 pub enum StatusTone {
     /// Informational notice.
     #[default]
@@ -83,7 +79,9 @@ pub fn render_toned(text: String, tone: StatusTone, cx: &App) -> AnyElement {
 /// Passive bottom-right toast drawn at priority 5; `None` while there is no
 /// notice. Takes no focus and no input.
 pub fn render(ui: &Entity<Ui>, cx: &App) -> Option<AnyElement> {
-    let text = ui.read(cx).toast.clone()?;
+    let ui = ui.read(cx);
+    let text = ui.toast.clone()?;
+    let tone = ui.toast_tone;
 
-    Some(render_toned(text, StatusTone::Info, cx))
+    Some(render_toned(text, tone, cx))
 }

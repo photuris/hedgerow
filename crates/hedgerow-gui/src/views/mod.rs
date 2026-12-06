@@ -7,6 +7,7 @@ pub mod confirm;
 pub mod contacts;
 pub mod input;
 pub mod layers;
+pub mod palette;
 pub mod search;
 pub mod settings;
 pub mod sidebar;

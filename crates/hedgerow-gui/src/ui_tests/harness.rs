@@ -12,6 +12,7 @@ use tokio::sync::broadcast::error::RecvError;
 
 use super::{device, has_text, main_text, open_test_window, setup, wait_until};
 use crate::app::{Boot, Hooks, Shell, View};
+use crate::format;
 use crate::views;
 
 /// Minimal view that subscribes to a [`Session`]'s broadcast channel, takes
@@ -85,7 +86,11 @@ fn the_shell_opens_on_the_placeholder(cx: &mut TestAppContext) {
     };
     let (w, _shell) = open_test_window(cx, |window, cx| cx.new(|cx| Shell::new(&boot, window, cx)));
 
-    assert_eq!(main_text(cx, w), "Select a conversation");
+    let text = main_text(cx, w);
+
+    assert!(text.contains("Select a conversation"), "{text}");
+    assert!(text.contains(&format::chord("K")), "{text}");
+    assert!(text.contains("Quick switcher"), "{text}");
 }
 
 #[gpui_kit::test]
