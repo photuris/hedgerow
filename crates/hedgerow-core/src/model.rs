@@ -268,6 +268,52 @@ pub struct SearchSnapshot {
     pub channels: Vec<Channel>,
 }
 
+/// Complete sidebar and header state for one node read from a single SQLite
+/// snapshot.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StoreSnapshot {
+    /// Conversations in display order: stored channels by slot, then contact
+    /// threads newest first.
+    pub threads: Vec<ThreadSummary>,
+    /// Stored channels of the node, ordered by slot index.
+    pub channels: Vec<Channel>,
+    /// Stored device record for the node, if present.
+    pub device: Option<DeviceInfo>,
+    /// Total unread incoming messages across contact threads and stored channels.
+    pub unread_total: u32,
+}
+
+/// One page of messages in a thread together with whether older rows exist.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MessagePage {
+    /// Messages in oldest-first order.
+    pub messages: Vec<Message>,
+    /// Whether at least one older message exists before `messages`.
+    pub has_older: bool,
+}
+
+/// Monotonic store revision counters split by domain.
+///
+/// Callers compare fields against their last observed snapshot to skip
+/// reloading domains that have not changed.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct StoreRevisionsSnapshot {
+    /// Incremented on every store mutation.
+    pub overall: u64,
+    /// Incremented when one or more new message rows are inserted.
+    pub message_inserts: u64,
+    /// Incremented when one or more existing message delivery statuses change.
+    pub message_statuses: u64,
+    /// Incremented when thread summaries, unread counts, or thread state may change.
+    pub threads: u64,
+    /// Incremented when stored channels change.
+    pub channels: u64,
+    /// Incremented when stored contacts change.
+    pub contacts: u64,
+    /// Incremented when the stored device record changes.
+    pub device: u64,
+}
+
 /// When a conversation raises a desktop notification.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

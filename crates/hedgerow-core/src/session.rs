@@ -437,13 +437,10 @@ impl Actor {
         Ok(())
     }
 
-    /// Writes a snapshot into the store: device, channels, then contacts.
+    /// Writes a snapshot into the store atomically: device, channels, and contacts.
     fn commit(&self, snapshot: &Snapshot) -> Result<()> {
-        let node = &snapshot.info.node_id;
-
-        self.store.save_device(&snapshot.info)?;
-        self.store.replace_channels(node, &snapshot.channels)?;
-        self.store.replace_contacts(node, &snapshot.contacts)
+        self.store
+            .commit_snapshot(&snapshot.info, &snapshot.channels, &snapshot.contacts)
     }
 
     /// Waits out a pending attempt and drops its radio, then the held one.
