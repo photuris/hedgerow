@@ -7,6 +7,8 @@ use chrono::{DateTime, Local, NaiveDate, TimeZone};
 use gpui_kit::{Hsla, Rgba};
 use hedgerow_core::model::{DeliveryStatus, Message};
 
+use crate::theme;
+
 /// Seconds in a day.
 const DAY_SECS: i64 = 86_400;
 
@@ -44,6 +46,36 @@ pub struct NameColors {
     pub name: Hsla,
     /// Tinted bubble background mixed into the raised surface.
     pub tint: Hsla,
+}
+
+/// Tinted fill, hairline border, and WCAG-verified foreground for a semantic
+/// pill or monogram badge.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PillColors {
+    /// Tinted background mixed into the host surface.
+    pub bg: Hsla,
+    /// Hairline border mixed into the host surface.
+    pub border: Hsla,
+    /// Foreground ink verified to meet WCAG 4.5:1 contrast against `bg`.
+    pub fg: Hsla,
+}
+
+/// Theme-harmonized sender name, bubble tint, and hairline border colours for
+/// an incoming channel message.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[allow(
+    dead_code,
+    reason = "shared colour primitive for channel message bubbles"
+)]
+pub struct BubbleColors {
+    /// Sender name colour verified to meet WCAG 4.5:1 contrast against the chat
+    /// background.
+    pub name: Hsla,
+    /// Tinted bubble surface guaranteed to preserve WCAG 4.5:1 body text
+    /// contrast whenever the unmodified raised surface is feasible.
+    pub tint: Hsla,
+    /// Subtle hairline border mixed into the raised surface.
+    pub border: Hsla,
 }
 
 /// Decodes a gamma-encoded sRGB channel to linear light.
@@ -195,6 +227,108 @@ pub fn path_label(path_len: i8) -> String {
         0 => "Direct".to_string(),
         1 => "1 hop".to_string(),
         n => format!("{n} hops"),
+    }
+}
+
+/// Deterministic palette index in `0..len` for `name` using a 32-bit FNV-1a
+/// hash of its UTF-8 bytes; returns `0` when `len == 0`.
+pub fn palette_index(name: &str, len: usize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+
+    let hash = name.as_bytes().iter().fold(0x811c_9dc5_u32, |hash, &byte| {
+        (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)
+    });
+
+    (hash as usize) % len
+}
+
+/// One- or two-character monogram initials for `name`.
+///
+/// Trims whitespace and returns `"?"` when empty. For two or more whitespace-
+/// separated words, takes the first Unicode scalar of each of the first two
+/// words uppercased. For a single word, strips leading `#` characters (keeping
+/// `"#"` when nothing remains) and takes up to two Unicode scalars uppercased.
+pub fn initials(name: &str) -> String {
+    let mut words = name.split_whitespace();
+    let Some(first) = words.next() else {
+        return "?".to_string();
+    };
+
+    if let Some(second) = words.next() {
+        let mut out = String::new();
+
+        if let Some(c) = first.chars().next() {
+            out.extend(c.to_uppercase());
+        }
+
+        if let Some(c) = second.chars().next() {
+            out.extend(c.to_uppercase());
+        }
+
+        return out;
+    }
+
+    let stripped = first.trim_start_matches('#');
+    let source = if stripped.is_empty() { "#" } else { stripped };
+    let mut out = String::new();
+
+    for c in source.chars().take(2) {
+        out.extend(c.to_uppercase());
+    }
+
+    out
+}
+
+/// Computes tinted background, border, and contrast-verified foreground ink for
+/// a semantic pill or badge placed on `surface`.
+pub fn pill_colors(accent: Hsla, surface: Hsla) -> PillColors {
+    let bg = theme::mix_hsla(accent, 0.14, surface);
+    let border = theme::mix_hsla(accent, 0.32, surface);
+    let fg = theme::ensure_contrast(accent, bg, 4.5);
+
+    PillColors { bg, border, fg }
+}
+
+/// Computes theme-harmonized sender label, bubble tint, and border colours for
+/// `name` from a 6-hue semantic palette.
+///
+/// Steps through fixed tint strengths down to `0.0` until body ink `fg` clears
+/// WCAG 4.5:1 contrast against the tinted surface; when even the unmodified
+/// `raised` surface fails contrast, terminates cleanly and returns `raised`.
+#[allow(
+    dead_code,
+    reason = "shared colour primitive for channel message bubbles"
+)]
+pub fn sender_bubble_colors(
+    name: &str,
+    palette: &[Hsla; 6],
+    bg: Hsla,
+    raised: Hsla,
+    fg: Hsla,
+) -> BubbleColors {
+    const TINT_STEPS: [f64; 7] = [0.12, 0.10, 0.08, 0.06, 0.04, 0.02, 0.0];
+
+    let accent = palette[palette_index(name, palette.len())];
+    let name_color = theme::ensure_contrast(accent, bg, 4.5);
+    let mut tint = raised;
+
+    for p in TINT_STEPS {
+        let candidate = theme::mix_hsla(accent, p, raised);
+
+        if theme::contrast_ratio(fg, candidate) >= 4.5 {
+            tint = candidate;
+            break;
+        }
+    }
+
+    let border = theme::mix_hsla(accent, 0.28, raised);
+
+    BubbleColors {
+        name: name_color,
+        tint,
+        border,
     }
 }
 
@@ -814,6 +948,197 @@ mod tests {
                 .collect();
 
             assert_eq!(joined, text);
+        }
+    }
+
+    mod theme_and_chromaticity_primitives {
+        use gpui_kit::component::try_parse_color;
+
+        use super::*;
+
+        fn parse(hex: &str) -> Hsla {
+            try_parse_color(hex).unwrap()
+        }
+
+        #[test]
+        fn initials_handles_empty_hashtags_and_multiword() {
+            assert_eq!(initials(""), "?");
+            assert_eq!(initials("   \t\n  "), "?");
+            assert_eq!(initials("Alice"), "AL");
+            assert_eq!(initials("a"), "A");
+            assert_eq!(initials("#test"), "TE");
+            assert_eq!(initials("##mesh"), "ME");
+            assert_eq!(initials("#"), "#");
+            assert_eq!(initials("###"), "#");
+            assert_eq!(initials("Alice Bob"), "AB");
+            assert_eq!(initials("  alice   smith "), "AS");
+            assert_eq!(initials("Alice Bob Carol"), "AB");
+        }
+
+        #[test]
+        fn palette_index_is_deterministic_and_guards_empty_len() {
+            assert_eq!(palette_index("Alice", 0), 0);
+            assert_eq!(palette_index("", 0), 0);
+
+            for name in ["", "a", "Alice", "Bob", "Carol", "#public"] {
+                let first = palette_index(name, 6);
+                let second = palette_index(name, 6);
+
+                assert_eq!(first, second, "{name}: index must be deterministic");
+                assert!(first < 6, "{name}: index out of range");
+            }
+
+            // Known 32-bit FNV-1a values modulo 6.
+            assert_eq!(palette_index("", 6), (0x811c_9dc5_usize) % 6);
+            assert_eq!(palette_index("a", 6), (0xe40c_292c_usize) % 6);
+        }
+
+        #[test]
+        fn pill_and_sender_bubble_colors_meet_wcag_across_feasible_themes() {
+            struct ThemeFixture {
+                name: &'static str,
+                bg: &'static str,
+                raised: &'static str,
+                fg: &'static str,
+                palette: [&'static str; 6],
+            }
+
+            let fixtures = [
+                ThemeFixture {
+                    name: "omarchy-dark",
+                    bg: "#1A1915",
+                    raised: "#211F1A",
+                    fg: "#ECE9E1",
+                    palette: [
+                        "#2B50A8", "#689D6A", "#98971A", "#D79921", "#B16286", "#CC241D",
+                    ],
+                },
+                ThemeFixture {
+                    name: "latte",
+                    bg: "#EFF1F5",
+                    raised: "#E6E9EF",
+                    fg: "#4C4F69",
+                    palette: [
+                        "#1E66F5", "#179299", "#40A02B", "#DF8E1D", "#8839EF", "#D20F39",
+                    ],
+                },
+                ThemeFixture {
+                    name: "dawn",
+                    bg: "#FAF4ED",
+                    raised: "#F2E9E1",
+                    fg: "#575279",
+                    palette: [
+                        "#286983", "#56949F", "#56949F", "#EA9D34", "#907AA9", "#B4637A",
+                    ],
+                },
+                ThemeFixture {
+                    name: "gruvbox",
+                    bg: "#282828",
+                    raised: "#32302F",
+                    fg: "#D4BE98",
+                    palette: [
+                        "#458588", "#689D6A", "#98971A", "#D79921", "#B16286", "#CC241D",
+                    ],
+                },
+                ThemeFixture {
+                    name: "default-light",
+                    bg: "#FFFFFF",
+                    raised: "#F2F2F2",
+                    fg: "#000000",
+                    palette: [
+                        "#2563EB", "#06B6D4", "#16A34A", "#EAB308", "#A855F7", "#DC2626",
+                    ],
+                },
+                ThemeFixture {
+                    name: "default-dark",
+                    bg: "#1A1A1A",
+                    raised: "#262626",
+                    fg: "#FFFFFF",
+                    palette: [
+                        "#3B82F6", "#22D3EE", "#22C55E", "#FACC15", "#C084FC", "#EF4444",
+                    ],
+                },
+            ];
+
+            // Find one sender name for every slot 0..6.
+            let mut senders: [Option<String>; 6] = Default::default();
+            let mut n = 0u32;
+
+            while senders.iter().any(Option::is_none) {
+                let candidate = format!("sender-{n}");
+                let idx = palette_index(&candidate, 6);
+
+                if senders[idx].is_none() {
+                    senders[idx] = Some(candidate);
+                }
+
+                n += 1;
+            }
+
+            let senders: Vec<String> = senders.into_iter().map(Option::unwrap).collect();
+
+            for fixture in &fixtures {
+                let bg = parse(fixture.bg);
+                let raised = parse(fixture.raised);
+                let fg = parse(fixture.fg);
+                let palette = fixture.palette.map(parse);
+
+                for (slot, (accent, sender)) in palette.iter().zip(&senders).enumerate() {
+                    let pill_bg = pill_colors(*accent, bg);
+                    let pill_bg_ratio = theme::contrast_ratio(pill_bg.fg, pill_bg.bg);
+
+                    assert!(
+                        pill_bg_ratio >= 4.5,
+                        "{} slot {slot}: pill_colors on bg contrast {pill_bg_ratio:.2} (< 4.5)",
+                        fixture.name
+                    );
+
+                    let pill_raised = pill_colors(*accent, raised);
+                    let pill_raised_ratio = theme::contrast_ratio(pill_raised.fg, pill_raised.bg);
+
+                    assert!(
+                        pill_raised_ratio >= 4.5,
+                        "{} slot {slot}: pill_colors on raised contrast {pill_raised_ratio:.2} (< 4.5)",
+                        fixture.name
+                    );
+
+                    let bubble = sender_bubble_colors(sender, &palette, bg, raised, fg);
+                    let name_ratio = theme::contrast_ratio(bubble.name, bg);
+                    let body_ratio = theme::contrast_ratio(fg, bubble.tint);
+
+                    assert!(
+                        name_ratio >= 4.5,
+                        "{} slot {slot}: sender name contrast {name_ratio:.2} (< 4.5)",
+                        fixture.name
+                    );
+                    assert!(
+                        body_ratio >= 4.5,
+                        "{} slot {slot}: bubble body text contrast {body_ratio:.2} (< 4.5)",
+                        fixture.name
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn infeasible_contrast_inputs_terminate_with_safe_fallbacks() {
+            let black = parse("#000000");
+            let white = parse("#ffffff");
+            let mid_gray = parse("#777777");
+
+            let resolved = theme::ensure_contrast_on(mid_gray, &[black, white], 4.5);
+
+            assert!(
+                resolved == black || resolved == white,
+                "infeasible mutually incompatible surfaces must return black or white fallback"
+            );
+
+            let bubble = sender_bubble_colors("Alice", &[black; 6], white, white, white);
+
+            assert_eq!(
+                bubble.tint, white,
+                "infeasible raised surface must terminate cleanly returning unmodified raised"
+            );
         }
     }
 }

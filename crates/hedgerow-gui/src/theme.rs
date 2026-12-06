@@ -66,11 +66,15 @@ pub fn detect_at(path: &Path) -> Option<Theme> {
 }
 
 /// Maps Omarchy `colors.toml` keys onto GPUI Kit `ThemeConfig` dot-notation
-/// color tokens. Pass the resulting map into a `ThemeConfig` (or serialize to
-/// JSON and apply onto `gpui_kit::component::Theme` on the foreground thread).
-/// Omarchy themes do not ship separate `border` / `input` tokens; derive those
-/// from `foreground` and `background` when applying the theme, holding control
-/// boundaries (`input`) to at least 3:1 contrast in both modes.
+/// color tokens. Pass the resulting map into a `ThemeConfig` (or apply onto
+/// `gpui_kit::component::Theme` on the foreground thread).
+///
+/// GPUI Kit's `accent` token is a subtle hover surface fill, not the vivid
+/// brand color; the brand color maps to `primary.background`, `ring`, and
+/// `sidebar.primary.background`. Omarchy themes do not ship separate `border`
+/// or `input` tokens; those are derived from `foreground` and `background`
+/// when applying the theme, holding control boundaries (`input`) to at least
+/// 3:1 contrast in both modes.
 pub fn gpui_tokens(t: &Theme) -> BTreeMap<&'static str, String> {
     let mut out = BTreeMap::new();
     let get = |keys: &[&str]| -> Option<&str> {
@@ -82,12 +86,13 @@ pub fn gpui_tokens(t: &Theme) -> BTreeMap<&'static str, String> {
         out.insert("background", bg.to_string());
     }
 
-    if let Some(chrome) = get(&["dark_background", "background"]) {
+    if let Some(chrome) = get(&["dark_background", "darker_background", "background"]) {
         out.insert("sidebar", chrome.to_string());
     }
 
     if let Some(raised) = get(&["lighter_background", "background"]) {
         out.insert("secondary", raised.to_string());
+        out.insert("popover", raised.to_string());
     }
 
     if let Some(fg) = get(&["foreground"]) {
@@ -103,29 +108,66 @@ pub fn gpui_tokens(t: &Theme) -> BTreeMap<&'static str, String> {
     }
 
     if let Some(accent) = get(&["accent"]) {
-        out.insert("accent", accent.to_string());
         out.insert("primary.background", accent.to_string());
         out.insert("ring", accent.to_string());
+        out.insert("sidebar.primary.background", accent.to_string());
 
         if let Some(on) = on_color(accent) {
             out.insert("primary.foreground", on.to_string());
+            out.insert("sidebar.primary.foreground", on.to_string());
         }
+    }
+
+    if let Some(link) = get(&["blue", "color4", "accent"]) {
+        out.insert("link", link.to_string());
     }
 
     if let Some(ok) = get(&["green", "color2"]) {
         out.insert("success", ok.to_string());
+        if let Some(on) = on_color(ok) {
+            out.insert("success.foreground", on.to_string());
+        }
     }
 
-    if let Some(warn) = get(&["yellow", "color3"]) {
+    if let Some(warn) = get(&["yellow", "orange", "color3"]) {
         out.insert("warning", warn.to_string());
+        if let Some(on) = on_color(warn) {
+            out.insert("warning.foreground", on.to_string());
+        }
     }
 
     if let Some(err) = get(&["red", "color1"]) {
         out.insert("danger", err.to_string());
+        if let Some(on) = on_color(err) {
+            out.insert("danger.foreground", on.to_string());
+        }
     }
 
     if let Some(info) = get(&["blue", "color4"]) {
         out.insert("info", info.to_string());
+        if let Some(on) = on_color(info) {
+            out.insert("info.foreground", on.to_string());
+        }
+    }
+
+    if let Some(c1) = get(&["blue", "color4"]) {
+        out.insert("chart.1", c1.to_string());
+    }
+
+    if let Some(c2) = get(&["cyan", "color6"]) {
+        out.insert("chart.2", c2.to_string());
+    }
+
+    if let Some(c3) = get(&["green", "color2"]) {
+        out.insert("chart.3", c3.to_string());
+    }
+
+    if let Some(c4) = get(&["magenta", "color5"]) {
+        out.insert("chart.4", c4.to_string());
+    }
+
+    if let Some(c5) = get(&["yellow", "color3"]) {
+        out.insert("chart.5", c5.to_string());
     }
 
     out
@@ -178,7 +220,8 @@ fn hsla_to_rgb8(color: Hsla) -> (u8, u8, u8) {
 
 /// Mixes `a` and `b` per 0..=255 sRGB channel: `a * p + b * (1 - p)`,
 /// rounded to the nearest whole number, with alpha 1.
-fn mix(a: Hsla, p: f64, b: Hsla) -> Hsla {
+pub fn mix_hsla(a: Hsla, p: f64, b: Hsla) -> Hsla {
+    let p = p.clamp(0.0, 1.0);
     let (ar, ag, ab) = hsla_to_rgb8(a);
     let (br, bg, bb) = hsla_to_rgb8(b);
     let blend = |ca: u8, cb: u8| {
@@ -194,6 +237,69 @@ fn mix(a: Hsla, p: f64, b: Hsla) -> Hsla {
         a: 1.0,
     }
     .into()
+}
+
+/// Adjusts `fg` toward the highest-min-contrast monochrome ink (`black` or
+/// `white`) across `surfaces` in 50 bounded 2% increments until its WCAG
+/// contrast ratio against every surface in `surfaces` is at least `target`.
+///
+/// Returns `fg` unchanged when `surfaces` is empty, `target <= 1.0`, `target`
+/// is NaN, or `fg` already satisfies `target` on every surface. Achieves
+/// `>= target` on every feasible surface set where `black` or `white` clears
+/// `target`, and returns that ink when no candidate can reach `target` across
+/// mutually incompatible surfaces (such as `[black, white]`).
+pub fn ensure_contrast_on(fg: Hsla, surfaces: &[Hsla], target: f64) -> Hsla {
+    if surfaces.is_empty()
+        || target <= 1.0
+        || target.is_nan()
+        || surfaces.iter().all(|&s| contrast_ratio(fg, s) >= target)
+    {
+        return fg;
+    }
+
+    let black = Hsla {
+        h: 0.0,
+        s: 0.0,
+        l: 0.0,
+        a: 1.0,
+    };
+    let white = Hsla {
+        h: 0.0,
+        s: 0.0,
+        l: 1.0,
+        a: 1.0,
+    };
+    let min_contrast = |ink: Hsla| {
+        surfaces
+            .iter()
+            .map(|&s| contrast_ratio(ink, s))
+            .fold(f64::INFINITY, f64::min)
+    };
+    let ink = if min_contrast(black) > min_contrast(white) {
+        black
+    } else {
+        white
+    };
+
+    for step in 1..=50 {
+        let candidate = mix_hsla(ink, f64::from(step) * 0.02, fg);
+
+        if surfaces
+            .iter()
+            .all(|&s| contrast_ratio(candidate, s) >= target)
+        {
+            return candidate;
+        }
+    }
+
+    ink
+}
+
+/// Adjusts `fg` toward `on_hsla(bg)` in 2% steps until its WCAG contrast ratio
+/// against `bg` is at least `target`. Returns `fg` unchanged when
+/// `target <= 1.0`, `target` is NaN, or `fg` already satisfies `target`.
+pub fn ensure_contrast(fg: Hsla, bg: Hsla, target: f64) -> Hsla {
+    ensure_contrast_on(fg, &[bg], target)
 }
 
 /// WCAG relative luminance of `color`.
@@ -212,8 +318,30 @@ fn relative_luminance(color: Hsla) -> f64 {
     0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
 }
 
+/// Black or white ink, whichever contrasts more with `bg` by WCAG relative
+/// luminance (delegating to [`on_color`]).
+pub fn on_hsla(bg: Hsla) -> Hsla {
+    let (r, g, b) = hsla_to_rgb8(bg);
+    let hex = format!("#{r:02x}{g:02x}{b:02x}");
+
+    match on_color(&hex) {
+        Some("#000000") => Hsla {
+            h: 0.0,
+            s: 0.0,
+            l: 0.0,
+            a: 1.0,
+        },
+        _ => Hsla {
+            h: 0.0,
+            s: 0.0,
+            l: 1.0,
+            a: 1.0,
+        },
+    }
+}
+
 /// WCAG contrast ratio between `a` and `b`.
-fn contrast_ratio(a: Hsla, b: Hsla) -> f64 {
+pub fn contrast_ratio(a: Hsla, b: Hsla) -> f64 {
     let la = relative_luminance(a);
     let lb = relative_luminance(b);
     let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
@@ -221,9 +349,44 @@ fn contrast_ratio(a: Hsla, b: Hsla) -> f64 {
     (hi + 0.05) / (lo + 0.05)
 }
 
+/// Base ANSI hue overrides parsed from an Omarchy theme.
+///
+/// `ThemeConfigColors`'s `base.*` fields are private in `gpui-component 0.11`,
+/// so these hues are applied directly onto `kit` and `kit.tokens` inside
+/// [`apply`].
+#[derive(Default)]
+struct BaseHues {
+    red: Option<Hsla>,
+    green: Option<Hsla>,
+    blue: Option<Hsla>,
+    yellow: Option<Hsla>,
+    magenta: Option<Hsla>,
+    cyan: Option<Hsla>,
+}
+
+impl BaseHues {
+    fn from_theme(t: &Theme) -> Self {
+        let parse = |keys: &[&str]| -> Option<Hsla> {
+            keys.iter()
+                .find_map(|k| t.colors.get(*k))
+                .and_then(|hex| try_parse_color(hex).ok())
+        };
+
+        Self {
+            red: parse(&["red", "color1"]),
+            green: parse(&["green", "color2"]),
+            blue: parse(&["blue", "color4"]),
+            yellow: parse(&["yellow", "color3"]),
+            magenta: parse(&["magenta", "color5"]),
+            cyan: parse(&["cyan", "color6"]),
+        }
+    }
+}
+
 /// Applies `theme` (when present) or the kit's default theme for `appearance`
-/// onto GPUI Kit's global theme, deriving hairline `border` and 3:1 contrast
-/// `input` edges and setting the 14 px font size and 8 px radius.
+/// onto GPUI Kit's global theme, mapping the full semantic palette, ensuring
+/// 3-step surface elevation, WCAG link contrast, hairline `border`, 3:1
+/// `input` edges, and 14 px font size / 8 px radius.
 pub fn apply(theme: Option<&Theme>, appearance: WindowAppearance, cx: &mut App) {
     let mode = match theme {
         Some(t) if t.mode == "dark" => ThemeMode::Dark,
@@ -235,7 +398,8 @@ pub fn apply(theme: Option<&Theme>, appearance: WindowAppearance, cx: &mut App) 
     } else {
         ThemeRegistry::global(cx).default_light_theme().clone()
     };
-    let (config, list_active) = match theme {
+    let is_custom = theme.is_some();
+    let (config, list_active, base_hues) = match theme {
         Some(t) => {
             let clean = Theme {
                 mode: t.mode.clone(),
@@ -247,6 +411,7 @@ pub fn apply(theme: Option<&Theme>, appearance: WindowAppearance, cx: &mut App) 
                     .collect(),
             };
             let tokens = gpui_tokens(&clean);
+            let base_hues = BaseHues::from_theme(&clean);
             let mut config = (*default_config).clone();
 
             config.mode = mode;
@@ -266,13 +431,37 @@ pub fn apply(theme: Option<&Theme>, appearance: WindowAppearance, cx: &mut App) 
                     }
                     "ring" => config.colors.ring = value,
                     "sidebar" => config.colors.sidebar = value,
+                    "sidebar.primary.background" => {
+                        config.colors.sidebar_primary = value;
+                    }
+                    "sidebar.primary.foreground" => {
+                        config.colors.sidebar_primary_foreground = value;
+                    }
                     "secondary" => config.colors.secondary = value,
-                    "accent" => config.colors.accent = value,
+                    "popover" => config.colors.popover = value,
                     "list.active" => config.colors.list_active = value,
+                    "link" => config.colors.link = value,
                     "success" => config.colors.success = value,
+                    "success.foreground" => {
+                        config.colors.success_foreground = value;
+                    }
                     "warning" => config.colors.warning = value,
+                    "warning.foreground" => {
+                        config.colors.warning_foreground = value;
+                    }
                     "danger" => config.colors.danger = value,
+                    "danger.foreground" => {
+                        config.colors.danger_foreground = value;
+                    }
                     "info" => config.colors.info = value,
+                    "info.foreground" => {
+                        config.colors.info_foreground = value;
+                    }
+                    "chart.1" => config.colors.chart_1 = value,
+                    "chart.2" => config.colors.chart_2 = value,
+                    "chart.3" => config.colors.chart_3 = value,
+                    "chart.4" => config.colors.chart_4 = value,
+                    "chart.5" => config.colors.chart_5 = value,
                     other => {
                         debug_assert!(false, "unmapped gpui token: {other}");
                     }
@@ -281,28 +470,155 @@ pub fn apply(theme: Option<&Theme>, appearance: WindowAppearance, cx: &mut App) 
 
             let list_active = tokens.get("list.active").cloned();
 
-            (Rc::new(config), list_active)
+            (Rc::new(config), list_active, base_hues)
         }
-        None => (Rc::new((*default_config).clone()), None),
+        None => (
+            Rc::new((*default_config).clone()),
+            None,
+            BaseHues::default(),
+        ),
     };
 
     KitTheme::update(cx, |kit| {
         kit.apply_config(&config);
 
-        if let Some(sel) = list_active
-            && let Ok(color) = try_parse_color(&sel)
-        {
-            kit.list_active = color;
-            kit.tokens.list_active = color.into();
+        if let Some(c) = base_hues.red {
+            kit.red = c;
+            kit.tokens.red = c.into();
+        }
+        if let Some(c) = base_hues.green {
+            kit.green = c;
+            kit.tokens.green = c.into();
+        }
+        if let Some(c) = base_hues.blue {
+            kit.blue = c;
+            kit.tokens.blue = c.into();
+        }
+        if let Some(c) = base_hues.yellow {
+            kit.yellow = c;
+            kit.tokens.yellow = c.into();
+        }
+        if let Some(c) = base_hues.magenta {
+            kit.magenta = c;
+            kit.tokens.magenta = c.into();
+        }
+        if let Some(c) = base_hues.cyan {
+            kit.cyan = c;
+            kit.tokens.cyan = c.into();
         }
 
         let bg = kit.background;
         let fg = kit.foreground;
-        let border = mix(fg, 0.14, bg);
-        let mut input = mix(fg, 1.0, bg);
+        let black = Hsla {
+            h: 0.0,
+            s: 0.0,
+            l: 0.0,
+            a: 1.0,
+        };
+        let white = Hsla {
+            h: 0.0,
+            s: 0.0,
+            l: 1.0,
+            a: 1.0,
+        };
+
+        // 3-step surface hierarchy: ensure sidebar (recessed chrome) and
+        // secondary (raised surface) step visibly off background.
+        if kit.sidebar == bg {
+            let target = if kit.is_dark() { black } else { fg };
+            let candidate = mix_hsla(target, 0.04, bg);
+            let sidebar = if candidate != bg {
+                candidate
+            } else {
+                mix_hsla(on_hsla(bg), 0.04, bg)
+            };
+
+            kit.sidebar = sidebar;
+            kit.tokens.sidebar = sidebar.into();
+        }
+
+        if kit.secondary == bg {
+            let candidate = if kit.is_dark() {
+                mix_hsla(fg, 0.06, bg)
+            } else {
+                let lighter = mix_hsla(white, 0.06, bg);
+
+                if lighter != bg {
+                    lighter
+                } else {
+                    mix_hsla(fg, 0.06, bg)
+                }
+            };
+            let secondary = if candidate != bg {
+                candidate
+            } else {
+                mix_hsla(on_hsla(bg), 0.06, bg)
+            };
+
+            kit.secondary = secondary;
+            kit.tokens.secondary = secondary.into();
+        }
+
+        if kit.popover == bg {
+            kit.popover = kit.secondary;
+            kit.tokens.popover = kit.secondary.into();
+        }
+
+        if is_custom {
+            let muted = mix_hsla(fg, 0.08, bg);
+
+            kit.muted = muted;
+            kit.tokens.muted = muted.into();
+            kit.skeleton = muted;
+            kit.tokens.skeleton = muted.into();
+
+            // GPUI Kit `accent` is a subtle hover surface fill, not the vivid
+            // brand color.
+            let hover = mix_hsla(fg, 0.08, bg);
+
+            kit.accent = hover;
+            kit.tokens.accent = hover.into();
+            kit.accent_foreground = fg;
+            kit.tokens.accent_foreground = fg.into();
+            kit.list_hover = hover;
+            kit.tokens.list_hover = hover.into();
+            kit.table_hover = hover;
+            kit.tokens.table_hover = hover.into();
+            kit.sidebar_accent = hover;
+            kit.tokens.sidebar_accent = hover.into();
+            kit.sidebar_accent_foreground = fg;
+            kit.tokens.sidebar_accent_foreground = fg.into();
+            kit.sidebar_foreground = fg;
+            kit.tokens.sidebar_foreground = fg.into();
+            kit.secondary_foreground = fg;
+            kit.tokens.secondary_foreground = fg.into();
+            kit.popover_foreground = fg;
+            kit.tokens.popover_foreground = fg.into();
+
+            let active = match list_active.and_then(|sel| try_parse_color(&sel).ok()) {
+                Some(color) if contrast_ratio(color, bg) > 2.0 => mix_hsla(color, 0.22, bg),
+                Some(color) => color,
+                None => mix_hsla(kit.primary, 0.14, bg),
+            };
+
+            kit.list_active = active;
+            kit.tokens.list_active = active.into();
+        }
+
+        let link = ensure_contrast_on(kit.link, &[bg, kit.secondary], 4.5);
+
+        kit.link = link;
+        kit.tokens.link = link.into();
+        kit.link_active = link;
+        kit.tokens.link_active = link.into();
+        kit.link_hover = link;
+        kit.tokens.link_hover = link.into();
+
+        let border = mix_hsla(fg, 0.14, bg);
+        let mut input = mix_hsla(fg, 1.0, bg);
 
         for step in 1..=100 {
-            let candidate = mix(fg, f64::from(step) / 100.0, bg);
+            let candidate = mix_hsla(fg, f64::from(step) / 100.0, bg);
 
             if contrast_ratio(candidate, bg) >= 3.0 {
                 input = candidate;
@@ -312,6 +628,8 @@ pub fn apply(theme: Option<&Theme>, appearance: WindowAppearance, cx: &mut App) 
 
         kit.border = border;
         kit.tokens.border = border.into();
+        kit.sidebar_border = border;
+        kit.tokens.sidebar_border = border.into();
         kit.input = input;
         kit.tokens.input = input.into();
         kit.font_size = px(14.);
@@ -717,5 +1035,228 @@ mod tests {
             rx.recv_timeout(Duration::from_millis(600)),
             Err(mpsc::RecvTimeoutError::Disconnected)
         );
+    }
+
+    mod theme_and_chromaticity_primitives {
+        use gpui_kit::{TestAppContext, component::ActiveTheme as _};
+
+        use super::*;
+
+        fn theme_with(mode: &str, pairs: &[(&str, &str)]) -> Theme {
+            Theme {
+                mode: mode.to_string(),
+                colors: pairs
+                    .iter()
+                    .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                    .collect(),
+            }
+        }
+
+        #[test]
+        fn gpui_tokens_maps_semantic_palette_without_vivid_accent() {
+            let t = theme_with(
+                "dark",
+                &[
+                    ("background", "#1A1915"),
+                    ("darker_background", "#141311"),
+                    ("lighter_background", "#211F1A"),
+                    ("foreground", "#ECE9E1"),
+                    ("muted", "#9A958A"),
+                    ("selection", "#3B372E"),
+                    ("accent", "#CC785C"),
+                    ("red", "#D65D0E"),
+                    ("green", "#98971A"),
+                    ("blue", "#458588"),
+                    ("yellow", "#D79921"),
+                    ("magenta", "#B16286"),
+                    ("cyan", "#689D6A"),
+                ],
+            );
+
+            let tokens = gpui_tokens(&t);
+
+            assert_eq!(
+                tokens.get("accent"),
+                None,
+                "vivid brand color must not be mapped to hover surface token `accent`"
+            );
+            assert_eq!(
+                tokens.get("primary.background").map(String::as_str),
+                Some("#CC785C")
+            );
+            assert_eq!(
+                tokens.get("primary.foreground").map(String::as_str),
+                Some("#000000")
+            );
+            assert_eq!(
+                tokens.get("sidebar.primary.background").map(String::as_str),
+                Some("#CC785C")
+            );
+            assert_eq!(
+                tokens.get("sidebar.primary.foreground").map(String::as_str),
+                Some("#000000")
+            );
+            assert_eq!(tokens.get("ring").map(String::as_str), Some("#CC785C"));
+            assert_eq!(tokens.get("sidebar").map(String::as_str), Some("#141311"));
+            assert_eq!(tokens.get("secondary").map(String::as_str), Some("#211F1A"));
+            assert_eq!(tokens.get("popover").map(String::as_str), Some("#211F1A"));
+            assert_eq!(tokens.get("link").map(String::as_str), Some("#458588"));
+            assert_eq!(tokens.get("success").map(String::as_str), Some("#98971A"));
+            assert_eq!(
+                tokens.get("success.foreground").map(String::as_str),
+                on_color("#98971A")
+            );
+            assert_eq!(tokens.get("warning").map(String::as_str), Some("#D79921"));
+            assert_eq!(
+                tokens.get("warning.foreground").map(String::as_str),
+                on_color("#D79921")
+            );
+            assert_eq!(tokens.get("danger").map(String::as_str), Some("#D65D0E"));
+            assert_eq!(
+                tokens.get("danger.foreground").map(String::as_str),
+                on_color("#D65D0E")
+            );
+            assert_eq!(tokens.get("info").map(String::as_str), Some("#458588"));
+            assert_eq!(
+                tokens.get("info.foreground").map(String::as_str),
+                on_color("#458588")
+            );
+            assert_eq!(tokens.get("chart.1").map(String::as_str), Some("#458588"));
+            assert_eq!(tokens.get("chart.2").map(String::as_str), Some("#689D6A"));
+            assert_eq!(tokens.get("chart.3").map(String::as_str), Some("#98971A"));
+            assert_eq!(tokens.get("chart.4").map(String::as_str), Some("#B16286"));
+            assert_eq!(tokens.get("chart.5").map(String::as_str), Some("#D79921"));
+        }
+
+        #[gpui_kit::test]
+        fn apply_enforces_elevation_base_hues_and_contrast(cx: &mut TestAppContext) {
+            let dark_omarchy = theme_with(
+                "dark",
+                &[
+                    ("background", "#1A1915"),
+                    ("foreground", "#ECE9E1"),
+                    ("accent", "#CC785C"),
+                    ("red", "#D65D0E"),
+                    ("green", "#98971A"),
+                    ("blue", "#2B50A8"),
+                    ("yellow", "#D79921"),
+                    ("magenta", "#B16286"),
+                    ("cyan", "#689D6A"),
+                ],
+            );
+            let light_latte = theme_with(
+                "light",
+                &[
+                    ("background", "#EFF1F5"),
+                    ("foreground", "#4C4F69"),
+                    ("accent", "#1E66F5"),
+                    ("red", "#D20F39"),
+                    ("green", "#40A02B"),
+                    ("blue", "#1E66F5"),
+                    ("yellow", "#DF8E1D"),
+                    ("magenta", "#8839EF"),
+                    ("cyan", "#179299"),
+                ],
+            );
+            let minimal_dark = theme_with(
+                "dark",
+                &[("background", "#1A1915"), ("foreground", "#ECE9E1")],
+            );
+            let minimal_light = theme_with(
+                "light",
+                &[("background", "#EFF1F5"), ("foreground", "#4C4F69")],
+            );
+
+            cx.update(|cx| {
+                gpui_kit::init(cx);
+
+                for (name, sample, appearance, check_hues) in [
+                    ("omarchy-dark", &dark_omarchy, WindowAppearance::Dark, true),
+                    (
+                        "catppuccin-latte",
+                        &light_latte,
+                        WindowAppearance::Light,
+                        true,
+                    ),
+                    ("minimal-dark", &minimal_dark, WindowAppearance::Dark, false),
+                    (
+                        "minimal-light",
+                        &minimal_light,
+                        WindowAppearance::Light,
+                        false,
+                    ),
+                ] {
+                    apply(Some(sample), appearance, cx);
+                    let kit = cx.theme();
+
+                    assert_ne!(
+                        kit.sidebar, kit.background,
+                        "{name}: sidebar must step off background"
+                    );
+                    assert_ne!(
+                        kit.secondary, kit.background,
+                        "{name}: secondary must step off background"
+                    );
+                    assert_ne!(
+                        kit.popover, kit.background,
+                        "{name}: popover must step off background"
+                    );
+                    assert_ne!(
+                        kit.accent, kit.primary,
+                        "{name}: hover fill `accent` must remain distinct from `primary`"
+                    );
+
+                    let link_on_bg = contrast_ratio(kit.link, kit.background);
+                    let link_on_sec = contrast_ratio(kit.link, kit.secondary);
+                    assert!(
+                        link_on_bg >= 4.5,
+                        "{name}: link contrast on background is {link_on_bg:.2} (< 4.5)"
+                    );
+                    assert!(
+                        link_on_sec >= 4.5,
+                        "{name}: link contrast on secondary is {link_on_sec:.2} (< 4.5)"
+                    );
+
+                    let input_ratio = contrast_ratio(kit.input, kit.background);
+                    assert!(
+                        input_ratio >= 3.0,
+                        "{name}: input boundary contrast is {input_ratio:.2} (< 3.0)"
+                    );
+
+                    if check_hues {
+                        assert_eq!(
+                            kit.red,
+                            try_parse_color(&sample.colors["red"]).unwrap(),
+                            "{name}: base red hue"
+                        );
+                        assert_eq!(
+                            kit.green,
+                            try_parse_color(&sample.colors["green"]).unwrap(),
+                            "{name}: base green hue"
+                        );
+                        assert_eq!(
+                            kit.blue,
+                            try_parse_color(&sample.colors["blue"]).unwrap(),
+                            "{name}: base blue hue"
+                        );
+                        assert_eq!(
+                            kit.yellow,
+                            try_parse_color(&sample.colors["yellow"]).unwrap(),
+                            "{name}: base yellow hue"
+                        );
+                        assert_eq!(
+                            kit.magenta,
+                            try_parse_color(&sample.colors["magenta"]).unwrap(),
+                            "{name}: base magenta hue"
+                        );
+                        assert_eq!(
+                            kit.cyan,
+                            try_parse_color(&sample.colors["cyan"]).unwrap(),
+                            "{name}: base cyan hue"
+                        );
+                    }
+                }
+            });
+        }
     }
 }

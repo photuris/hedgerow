@@ -27,6 +27,14 @@ pub const PRIORITY_CHANNEL: usize = 3;
 /// Paint priority for the contact export card dialog.
 pub const PRIORITY_EXPORT: usize = 4;
 
+/// Paint priority for the command palette overlay (top modal tier, below
+/// [`PRIORITY_TOAST`]).
+#[allow(
+    dead_code,
+    reason = "paint priority reserved for command palette layer"
+)]
+pub const PRIORITY_PALETTE: usize = 4;
+
 /// Paint priority for the passive toast overlay (never pushed onto
 /// [`LayerStack`]).
 pub const PRIORITY_TOAST: usize = 5;

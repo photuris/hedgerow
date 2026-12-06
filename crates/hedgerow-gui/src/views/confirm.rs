@@ -108,11 +108,26 @@ pub fn modal(
 }
 
 /// A yes/no question: `props.lines` are the body, `props.confirm_label` names
-/// the action as a verb. Enter and the primary button confirm; `Close`, Cancel,
+/// the action as a verb. Enter and the confirm button confirm; `Close`, Cancel,
 /// and the backdrop cancel. With `props.needs_connection` the confirm button is
 /// disabled unless the session is connected, with tooltip `"Not connected"`.
 pub fn confirm(
     props: ConfirmProps,
+    ui: &Entity<Ui>,
+    focus_handle: &FocusHandle,
+    on_confirm: impl Fn(&mut Window, &mut App) + 'static,
+    on_cancel: impl Fn(&mut Window, &mut App) + 'static,
+    cx: &App,
+) -> impl IntoElement {
+    confirm_with_tone(props, false, ui, focus_handle, on_confirm, on_cancel, cx)
+}
+
+/// Like [`confirm`], with `destructive` selecting a danger-styled confirm
+/// button and attaching a zero-sized `"dialog-confirm-danger"` marker inside
+/// `"dialog-buttons"`.
+pub fn confirm_with_tone(
+    props: ConfirmProps,
+    destructive: bool,
     ui: &Entity<Ui>,
     focus_handle: &FocusHandle,
     on_confirm: impl Fn(&mut Window, &mut App) + 'static,
@@ -135,6 +150,12 @@ pub fn confirm(
     let confirm_key = Rc::clone(&on_confirm);
     let cancel_btn = Rc::clone(&on_cancel);
     let card_focus = focus_handle.clone();
+    let confirm_button = Button::new("dialog-confirm");
+    let confirm_button = if destructive {
+        confirm_button.danger()
+    } else {
+        confirm_button.primary()
+    };
     let body = div()
         .flex()
         .flex_col()
@@ -158,9 +179,19 @@ pub fn confirm(
             div()
                 .id("dialog-buttons")
                 .test_support()
+                .relative()
                 .flex()
                 .justify_end()
                 .gap(px(8.))
+                .when(destructive, |d| {
+                    d.child(
+                        div()
+                            .id("dialog-confirm-danger")
+                            .test_support()
+                            .absolute()
+                            .size_0(),
+                    )
+                })
                 .child(views::labelled(
                     Button::new("dialog-cancel")
                         .secondary()
@@ -172,8 +203,7 @@ pub fn confirm(
                     "Cancel",
                 ))
                 .child(views::labelled(
-                    Button::new("dialog-confirm")
-                        .primary()
+                    confirm_button
                         .small()
                         .label(confirm_label.clone())
                         .disabled(offline)
@@ -236,7 +266,7 @@ fn modal_card(
 ) -> impl InteractiveElement + IntoElement {
     let theme = cx.theme();
     let scrim = theme.overlay;
-    let bg = theme.background;
+    let bg = theme.popover;
     let border = theme.border;
 
     div()
