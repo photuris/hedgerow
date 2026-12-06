@@ -21,6 +21,7 @@ use hedgerow_core::text::{self, PUBLIC_CHANNEL_SECRET, hashtag_secret};
 use super::device::current_device;
 use super::{SelectOption, action_row, row_label, setting_row};
 use crate::app::{Ui, connected_node};
+use crate::format;
 use crate::views::{
     self,
     confirm::{ConfirmProps, Pending},
@@ -319,7 +320,7 @@ impl Render for Channels {
                 let view_cancel = cx.entity().clone();
 
                 Some(
-                    views::confirm::confirm(
+                    views::confirm::confirm_with_tone(
                         ConfirmProps {
                             scope_id: "layer-channel".into(),
                             priority: PRIORITY_CHANNEL,
@@ -328,6 +329,7 @@ impl Render for Channels {
                             confirm_label: "Remove".to_string(),
                             needs_connection: true,
                         },
+                        true,
                         &self.ui,
                         focus_handle,
                         move |window, cx| {
@@ -419,7 +421,7 @@ impl Render for Channels {
                                         .truncate()
                                         .child(views::text("Name")),
                                 )
-                                .child(div().w(px(70.)).flex_none().child(views::text("Kind")))
+                                .child(div().w(px(76.)).flex_none().child(views::text("Kind")))
                                 .child(div().w(px(240.)).flex_none().child(views::text("Key"))),
                         )
                         .children(channels.iter().map(|ch| {
@@ -429,6 +431,12 @@ impl Render for Channels {
                             let key = text::to_hex(&ch.secret);
                             let copy_key = key.clone();
                             let kind = channel_kind(ch);
+                            let kind_accent = match kind {
+                                "Public" => theme.green,
+                                "Hashtag" => theme.blue,
+                                _ => theme.magenta,
+                            };
+                            let kind_pill = format::pill_colors(kind_accent, bg);
                             let name = ch.name.clone();
                             let removed = ch.clone();
                             let ui_copy = self.ui.clone();
@@ -470,12 +478,19 @@ impl Render for Channels {
                                         .child(views::text(name)),
                                 )
                                 .child(
-                                    div()
-                                        .w(px(70.))
-                                        .flex_none()
-                                        .text_size(views::TEXT_CAPTION)
-                                        .text_color(muted)
-                                        .child(views::text(kind)),
+                                    div().w(px(76.)).flex_none().flex().items_center().child(
+                                        div()
+                                            .px(px(6.))
+                                            .py(px(1.))
+                                            .rounded_full()
+                                            .bg(kind_pill.bg)
+                                            .border_1()
+                                            .border_color(kind_pill.border)
+                                            .text_size(views::TEXT_EYEBROW)
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(kind_pill.fg)
+                                            .child(views::text(kind)),
+                                    ),
                                 )
                                 .child(
                                     div()

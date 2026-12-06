@@ -697,3 +697,219 @@ fn capacity_warning_shows_for_exact_limit_and_stays_hidden_when_saturated(cx: &m
         "Device facts must show Table full badge for exact limit"
     );
 }
+
+mod sidebar_contacts_search_settings_craft {
+    use hedgerow_core::model::{DeliveryStatus, Direction, NewMessage, ThreadId};
+
+    use super::*;
+    use crate::ui_tests::main_text;
+
+    #[gpui_kit::test]
+    fn contacts_cache_skips_unrelated_message_inserts_bump(cx: &mut TestAppContext) {
+        let f = setup("contacts", cx);
+        let node = device(cx, &f).node_id;
+
+        let (revs_before, misses_before, rebuilds_before) = cx.update(|cx| {
+            (
+                f.ui.read(cx).store_revisions(),
+                views::contacts::test_cache_misses(),
+                views::contacts::test_index_rebuilds(),
+            )
+        });
+
+        in_app(cx, &f, |ui, cx| {
+            ui.store
+                .insert_message(
+                    &node,
+                    &NewMessage {
+                        thread: ThreadId::Channel(0),
+                        direction: Direction::In,
+                        sender: Some("Alice".into()),
+                        text: "unrelated chat traffic".into(),
+                        sender_ts: 1_760_000_123,
+                        received_at: 1_760_000_123,
+                        path_len: None,
+                        snr: None,
+                        status: DeliveryStatus::Received,
+                    },
+                )
+                .unwrap();
+            ui.bump(cx);
+        });
+        settle(cx, f.window);
+
+        let (revs_after, misses_after, rebuilds_after) = cx.update(|cx| {
+            (
+                f.ui.read(cx).store_revisions(),
+                views::contacts::test_cache_misses(),
+                views::contacts::test_index_rebuilds(),
+            )
+        });
+
+        assert!(
+            revs_after.message_inserts > revs_before.message_inserts,
+            "message_inserts revision must have advanced"
+        );
+        assert_eq!(
+            revs_after.contacts, revs_before.contacts,
+            "contacts revision must stay unchanged on message insert"
+        );
+        assert_eq!(
+            misses_after, misses_before,
+            "Contacts cache must skip recomputation on unrelated message_inserts bump"
+        );
+        assert_eq!(
+            rebuilds_after, rebuilds_before,
+            "Contacts pre-index must skip SQLite reload on unrelated message_inserts bump"
+        );
+
+        // Filtering and sorting reuse the pre-indexed snapshot without reloading SQLite.
+        cx.update_window(f.window, |_, window, cx| {
+            window.click("contact-search", cx);
+            window.input("ali", cx);
+        })
+        .unwrap();
+        settle(cx, f.window);
+
+        cx.update_window(f.window, |_, window, cx| {
+            window.click("sort-heard", cx);
+        })
+        .unwrap();
+        settle(cx, f.window);
+
+        assert!(
+            views::contacts::test_cache_misses() > misses_after,
+            "filter and sort changes must recompute visible order"
+        );
+        assert_eq!(
+            views::contacts::test_index_rebuilds(),
+            rebuilds_after,
+            "typing search or toggling sort must not rebuild pre-indexed contacts"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn remove_contact_emits_danger_while_apply_device_does_not(cx: &mut TestAppContext) {
+        let f = setup("contacts", cx);
+        let first_key = f.fake.state().contacts[0].public_key.clone();
+        let row_id = views::keyed_id("contact-row", first_key);
+        let remove = button_in(cx, f.window, row_id, "Remove");
+
+        click_snapshot(cx, &f, &remove);
+        assert!(
+            cx.update_window(f.window, |_, window, _| {
+                window.try_find("dialog-confirm").is_some()
+                    && window.try_find("dialog-confirm-danger").is_some()
+            })
+            .unwrap(),
+            "Remove contact confirmation must emit dialog-confirm-danger"
+        );
+
+        cx.update_window(f.window, |_, window, cx| {
+            window.click("dialog-cancel", cx);
+        })
+        .unwrap();
+        settle(cx, f.window);
+
+        in_app(cx, &f, |ui, cx| {
+            ui.open_settings(SettingsTab::Device, cx);
+        });
+        settle(cx, f.window);
+
+        cx.update_window(f.window, |_, window, cx| {
+            window.click("dev-power", cx);
+            window.press("secondary-a", cx);
+            window.press("backspace", cx);
+            window.input("18", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        settle(cx, f.window);
+
+        let apply = button(cx, f.window, "Apply", false);
+
+        click_snapshot(cx, &f, &apply);
+        assert!(
+            cx.update_window(f.window, |_, window, _| {
+                window.try_find("dialog-confirm").is_some()
+                    && window.try_find("dialog-confirm-danger").is_none()
+            })
+            .unwrap(),
+            "Apply device settings confirmation must NOT emit dialog-confirm-danger"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn search_renders_skeleton_while_paused_and_replaces_with_hits(cx: &mut TestAppContext) {
+        let f = setup("contacts", cx);
+        let gate = cx.update(|cx| f.ui.read(cx).arm_search_gate());
+
+        in_app(cx, &f, |ui, cx| ui.set_search("antenna".into(), cx));
+        cx.run_until_parked();
+        cx.update_window(f.window, |_, window, cx| {
+            window.simulate_next_frame(cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+
+        gate.wait_captured();
+        cx.update_window(f.window, |_, window, cx| {
+            window.simulate_next_frame(cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+
+        assert!(
+            cx.update_window(f.window, |_, window, _| {
+                window.try_find("search-skeleton").is_some()
+                    && window.find_all("search-hit").is_empty()
+            })
+            .unwrap(),
+            "Search must render id(\"search-skeleton\") while initial background search is paused"
+        );
+        assert!(
+            main_text(cx, f.window).contains("Searching…"),
+            "header detail must still report Searching… while loading"
+        );
+
+        gate.release();
+        settle(cx, f.window);
+
+        assert!(
+            cx.update_window(f.window, |_, window, _| {
+                window.try_find("search-skeleton").is_none()
+                    && !window.find_all("search-hit").is_empty()
+            })
+            .unwrap(),
+            "Search must replace skeleton with hits once background search completes"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn sidebar_open_palette_button_opens_command_palette(cx: &mut TestAppContext) {
+        let f = setup("contacts", cx);
+
+        assert!(
+            cx.update_window(f.window, |_, window, _| {
+                window.try_find("open-palette").is_some() && window.try_find("palette").is_none()
+            })
+            .unwrap(),
+            "open-palette button must exist in sidebar and palette must start closed"
+        );
+
+        raw_click(cx, f.window, "open-palette");
+        settle(cx, f.window);
+
+        assert!(
+            cx.update(|cx| f.ui.read(cx).palette_open),
+            "clicking open-palette must set ui.palette_open"
+        );
+        assert!(
+            cx.update_window(f.window, |_, window, _| {
+                window.try_find("palette").is_some()
+            })
+            .unwrap(),
+            "clicking open-palette must render id(\"palette\")"
+        );
+    }
+}

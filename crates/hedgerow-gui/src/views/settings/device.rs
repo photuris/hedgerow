@@ -275,8 +275,16 @@ fn location_options() -> Vec<SelectOption<u8>> {
 }
 
 /// One label and value line of the read-only device facts block.
-fn fact_row(label: &str, value: String, extra: Option<AnyElement>, cx: &App) -> impl IntoElement {
-    let muted = cx.theme().muted_foreground;
+fn fact_row(
+    label: &str,
+    value: String,
+    tabular: bool,
+    extra: Option<AnyElement>,
+    cx: &App,
+) -> impl IntoElement {
+    let theme = cx.theme();
+    let muted = theme.muted_foreground;
+    let mono = theme.mono_font_family.clone();
 
     div()
         .flex()
@@ -289,18 +297,21 @@ fn fact_row(label: &str, value: String, extra: Option<AnyElement>, cx: &App) -> 
                 .text_color(muted)
                 .child(views::text(label)),
         )
-        .child(div().min_w_0().child(views::text(value)))
+        .child(
+            div()
+                .min_w_0()
+                .when(tabular, |d| d.font_family(mono))
+                .child(views::text(value)),
+        )
         .when_some(extra, |d, el| d.child(el))
 }
 
-/// Section subheading (`h3`) inside the Device tab.
-fn section_heading(title: &str) -> impl IntoElement {
+/// Calm unhighlighted section eyebrow inside the Device tab.
+fn section_heading(title: &str, cx: &App) -> impl IntoElement {
     div()
         .mt(px(18.))
         .mb(px(6.))
-        .text_size(views::TEXT_BODY)
-        .font_weight(FontWeight::SEMIBOLD)
-        .child(views::text(title))
+        .child(views::eyebrow(title, cx))
 }
 
 /// The Device tab container: keys a [`DeviceView`] by `info.node_id` so the
@@ -1229,11 +1240,13 @@ impl Render for DeviceView {
         let muted = theme.muted_foreground;
         let danger = theme.danger;
         let warning = theme.warning;
+        let mono = theme.mono_font_family.clone();
         let contacts_capacity = capacity_status(contact_count, info.max_contacts).map(|status| {
             let (label, color) = match status {
                 CapacityStatus::Full => ("Table full", danger),
                 CapacityStatus::NearFull => ("Near limit", warning),
             };
+            let pill = format::pill_colors(color, secondary);
 
             div()
                 .id("device-contacts-capacity")
@@ -1241,13 +1254,13 @@ impl Render for DeviceView {
                 .flex_none()
                 .px(px(6.))
                 .py(px(1.))
-                .rounded(px(8.))
-                .bg(color.opacity(0.15))
+                .rounded_full()
+                .bg(pill.bg)
                 .border_1()
-                .border_color(color.opacity(0.4))
+                .border_color(pill.border)
                 .text_size(views::TEXT_EYEBROW)
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(color)
+                .text_color(pill.fg)
                 .child(views::text(label))
                 .into_any_element()
         });
@@ -1348,19 +1361,21 @@ impl Render for DeviceView {
                     .py(px(6.))
                     .rounded(views::RADIUS_CONTROL)
                     .bg(secondary)
-                    .child(fact_row("Name", info.name.clone(), None, cx))
-                    .child(fact_row("Model", unknown(&info.model), None, cx))
-                    .child(fact_row("Firmware", firmware, None, cx))
+                    .child(fact_row("Name", info.name.clone(), false, None, cx))
+                    .child(fact_row("Model", unknown(&info.model), false, None, cx))
+                    .child(fact_row("Firmware", firmware, false, None, cx))
                     .child(fact_row(
                         "Public key",
                         info.node_id.clone(),
+                        true,
                         Some(copy_button),
                         cx,
                     ))
-                    .child(fact_row("Battery", battery, None, cx))
+                    .child(fact_row("Battery", battery, true, None, cx))
                     .child(fact_row(
                         "Max contacts",
                         max_contacts,
+                        true,
                         contacts_capacity,
                         cx,
                     ))
@@ -1368,11 +1383,12 @@ impl Render for DeviceView {
                         "Max channels",
                         info.max_channels
                             .map_or("Unknown".to_string(), |n| n.to_string()),
+                        true,
                         None,
                         cx,
                     )),
             )
-            .child(section_heading("Settings"))
+            .child(section_heading("Settings", cx))
             .child(
                 setting_row(cx).child(row_label("Name")).child(
                     Input::new(&self.name_input)
@@ -1390,10 +1406,16 @@ impl Render for DeviceView {
                         Input::new(&self.power_input)
                             .id("dev-power")
                             .aria_label("TX power")
+                            .font_family(mono.clone())
                             .small()
                             .w(px(NUMBER_INPUT_WIDTH)),
                     )
-                    .child(div().text_color(muted).child(views::text("dBm"))),
+                    .child(
+                        div()
+                            .font_family(mono.clone())
+                            .text_color(muted)
+                            .child(views::text("dBm")),
+                    ),
             )
             .child(
                 setting_row(cx)
@@ -1402,14 +1424,20 @@ impl Render for DeviceView {
                         Input::new(&self.freq_input)
                             .id("dev-freq")
                             .aria_label("Frequency")
+                            .font_family(mono.clone())
                             .small()
                             .w(px(NUMBER_INPUT_WIDTH)),
                     )
-                    .child(div().text_color(muted).child(views::text("MHz"))),
+                    .child(
+                        div()
+                            .font_family(mono.clone())
+                            .text_color(muted)
+                            .child(views::text("MHz")),
+                    ),
             )
             .child(
                 setting_row(cx).child(row_label("Bandwidth")).child(
-                    div().flex_1().min_w_0().child(
+                    div().flex_1().min_w_0().font_family(mono.clone()).child(
                         Select::new(&self.bw_select)
                             .id("dev-bw")
                             .accessibility_label("Bandwidth")
@@ -1420,7 +1448,7 @@ impl Render for DeviceView {
             )
             .child(
                 setting_row(cx).child(row_label("Spreading factor")).child(
-                    div().flex_1().min_w_0().child(
+                    div().flex_1().min_w_0().font_family(mono.clone()).child(
                         Select::new(&self.sf_select)
                             .id("dev-sf")
                             .accessibility_label("Spreading factor")
@@ -1431,7 +1459,7 @@ impl Render for DeviceView {
             )
             .child(
                 setting_row(cx).child(row_label("Coding rate")).child(
-                    div().flex_1().min_w_0().child(
+                    div().flex_1().min_w_0().font_family(mono).child(
                         Select::new(&self.cr_select)
                             .id("dev-cr")
                             .accessibility_label("Coding rate")
@@ -1515,7 +1543,7 @@ impl Render for DeviceView {
                         .child(views::text(problem)),
                 )
             })
-            .child(section_heading("Radio"))
+            .child(section_heading("Radio", cx))
             .child(
                 action_row()
                     .child(views::labelled(

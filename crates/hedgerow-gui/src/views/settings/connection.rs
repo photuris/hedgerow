@@ -1,8 +1,9 @@
 //! The Connection tab: transport, target, and the connect buttons.
 
 use gpui_kit::{
-    AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    Render, Styled as _, Subscription, Task, TestSupportExt as _, Window,
+    AnyElement, AppContext as _, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, Styled as _, Subscription, Task, TestSupportExt as _, Window,
+    assets::IconName as AssetIconName,
     component::{
         ActiveTheme as _, Disableable as _, IndexPath, Sizable as _,
         button::{Button, ButtonVariants as _},
@@ -10,6 +11,7 @@ use gpui_kit::{
         input::{Input, InputState},
         radio::{Radio, RadioGroup},
         select::{Select, SelectEvent, SelectState},
+        spinner::Spinner,
     },
     div,
     prelude::FluentBuilder as _,
@@ -21,6 +23,7 @@ use hedgerow_core::session::{Command, ConnState};
 
 use super::{Draft, NUMBER_INPUT_WIDTH, SelectOption, action_row, row_label, setting_row};
 use crate::app::{SettingsTab, Ui, View};
+use crate::format;
 use crate::views::{
     self,
     input::{Ownership, ValueSync},
@@ -377,7 +380,60 @@ impl Render for Connection {
             busy.then_some("Already connected")
         };
         let selected_transport = TRANSPORTS.iter().position(|(t, _)| *t == cfg.transport);
-        let muted = cx.theme().muted_foreground;
+        let theme = cx.theme();
+        let bg = theme.background;
+        let border = theme.border;
+        let muted = theme.muted_foreground;
+        let muted_surface = theme.muted;
+        let primary = theme.primary;
+        let (status_bg, status_border, status_fg, status_leading): (
+            gpui_kit::Hsla,
+            gpui_kit::Hsla,
+            gpui_kit::Hsla,
+            Option<AnyElement>,
+        ) = match &state {
+            ConnState::Connected(_) => {
+                let pill = format::pill_colors(theme.success, bg);
+
+                (
+                    pill.bg,
+                    pill.border,
+                    pill.fg,
+                    Some(
+                        views::extra_icon(AssetIconName::CircleCheck)
+                            .with_size(px(13.))
+                            .text_color(pill.fg)
+                            .into_any_element(),
+                    ),
+                )
+            }
+            ConnState::Connecting => {
+                let pill = format::pill_colors(theme.warning, bg);
+
+                (
+                    pill.bg,
+                    pill.border,
+                    pill.fg,
+                    Some(Spinner::new().xsmall().color(pill.fg).into_any_element()),
+                )
+            }
+            ConnState::Failed(_) => {
+                let pill = format::pill_colors(theme.danger, bg);
+
+                (
+                    pill.bg,
+                    pill.border,
+                    pill.fg,
+                    Some(
+                        views::extra_icon(AssetIconName::CircleAlert)
+                            .with_size(px(13.))
+                            .text_color(pill.fg)
+                            .into_any_element(),
+                    ),
+                )
+            }
+            ConnState::Disconnected => (muted_surface, border, muted, None),
+        };
         let session_connect = session.clone();
         let session_disconnect = session;
 
@@ -438,11 +494,15 @@ impl Render for Connection {
                         div()
                             .id("ble-scanning")
                             .test_support()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
                             .px(px(10.))
                             .pt(px(2.))
                             .pb(px(4.))
                             .text_size(views::TEXT_CAPTION)
                             .text_color(muted)
+                            .child(Spinner::new().xsmall().color(primary))
                             .child(views::text("Scanning…")),
                     )
                 })
@@ -597,11 +657,25 @@ impl Render for Connection {
                     )),
             )
             .child(
-                div()
-                    .id("status-line")
-                    .test_support()
-                    .text_color(muted)
-                    .child(views::text(status_line(&state))),
+                div().flex().items_center().child(
+                    div()
+                        .id("status-line")
+                        .test_support()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .px(px(10.))
+                        .py(px(4.))
+                        .rounded_full()
+                        .bg(status_bg)
+                        .border_1()
+                        .border_color(status_border)
+                        .text_size(views::TEXT_CAPTION)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(status_fg)
+                        .when_some(status_leading, |d, icon| d.child(icon))
+                        .child(views::text(status_line(&state))),
+                ),
             )
     }
 }

@@ -8,16 +8,18 @@ use gpui_kit::{
     Window,
     assets::IconName as AssetIconName,
     component::{
-        ActiveTheme as _, Disableable as _, IconName, Sizable as _,
+        ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _,
         button::{Button, ButtonVariants as _},
         input::{Input, InputState},
         scroll::ScrollableElement as _,
+        spinner::Spinner,
         tooltip::Tooltip,
     },
     div,
     prelude::FluentBuilder as _,
     px,
 };
+use hedgerow_core::config::Transport;
 use hedgerow_core::model::{NotifyMode, ThreadId, ThreadSummary};
 use hedgerow_core::session::{Command, ConnState};
 
@@ -28,6 +30,55 @@ use crate::views::{
     input::{Ownership, ValueSync},
     layers::{LayerStack, PRIORITY_ROW_MENU},
 };
+
+/// Battery icon tier mapped from a 0..=100 charge percentage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BatteryIconTier {
+    /// 75 % to 100 %.
+    Full,
+    /// 40 % to 74 %.
+    Medium,
+    /// 15 % to 39 %.
+    Low,
+    /// Below 15 %.
+    Critical,
+}
+
+impl BatteryIconTier {
+    /// Lucide battery icon for this charge tier.
+    fn icon(self) -> AssetIconName {
+        match self {
+            BatteryIconTier::Full => AssetIconName::BatteryFull,
+            BatteryIconTier::Medium => AssetIconName::BatteryMedium,
+            BatteryIconTier::Low => AssetIconName::BatteryLow,
+            BatteryIconTier::Critical => AssetIconName::BatteryWarning,
+        }
+    }
+}
+
+/// Classifies a battery charge percentage into its icon tier:
+/// `>= 75` -> [`BatteryIconTier::Full`], `>= 40` -> [`BatteryIconTier::Medium`],
+/// `>= 15` -> [`BatteryIconTier::Low`], `< 15` -> [`BatteryIconTier::Critical`].
+pub(crate) fn battery_icon_tier(pct: u8) -> BatteryIconTier {
+    if pct >= 75 {
+        BatteryIconTier::Full
+    } else if pct >= 40 {
+        BatteryIconTier::Medium
+    } else if pct >= 15 {
+        BatteryIconTier::Low
+    } else {
+        BatteryIconTier::Critical
+    }
+}
+
+/// Lucide transport icon for the configured radio connection transport.
+fn transport_icon(transport: Transport) -> AssetIconName {
+    match transport {
+        Transport::Ble => AssetIconName::Bluetooth,
+        Transport::Serial => AssetIconName::Usb,
+        Transport::Tcp => AssetIconName::Wifi,
+    }
+}
 
 /// Where, for which thread, with which notification mode, and whether that
 /// thread is archived, the row menu is open.
@@ -156,13 +207,15 @@ impl Sidebar {
         cx.notify();
     }
 
-    /// Renders the top row: collapse button and message search box.
+    /// Renders the top row: collapse button, message search box, and palette trigger.
     fn render_head(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let border = cx.theme().border;
         let hide_title = format!("Hide sidebar ({})", format::chord("B"));
         let search_tip = format!("Search messages ({})", format::chord("F"));
+        let palette_tip = format!("Quick switcher ({})", format::chord("K"));
         let ui_toggle = self.ui.clone();
         let ui_clear = self.ui.clone();
+        let ui_palette = self.ui.clone();
         let has_search = !self.last_search.is_empty();
 
         div()
@@ -224,33 +277,85 @@ impl Sidebar {
                         }),
                 )
             })
+            .child(
+                Button::new("open-palette")
+                    .ghost()
+                    .xsmall()
+                    .icon(views::extra_icon(AssetIconName::Command))
+                    .accessibility_label(palette_tip.clone())
+                    .tooltip(palette_tip)
+                    .on_click(move |_, _, cx| {
+                        ui_palette.update(cx, |ui, cx| ui.open_palette(cx));
+                    }),
+            )
     }
 
-    /// Renders the connection chip: coloured dot, device name, state, battery.
+    /// Renders the inset raised connection card: tinted transport badge,
+    /// device name, state, and color-coded battery indicator.
     fn render_conn_chip(&self, cx: &App) -> impl IntoElement {
         let ui = self.ui.read(cx);
         let state = ui.state.clone();
+        let transport = ui.config.connection.transport;
         let theme = cx.theme();
+        let card_bg = theme.secondary;
         let muted = theme.muted_foreground;
         let hover_bg = theme.list_hover;
-        let (dot_color, label, battery) = match &state {
+        let (badge_bg, badge_border, badge_fg, connecting, label, battery) = match &state {
             ConnState::Connected(device) => {
+                let pill = format::pill_colors(theme.success, card_bg);
                 let battery = device.battery_mv.map(|mv| {
                     let pct = format::battery_percent(mv);
+                    let tier = battery_icon_tier(pct);
                     let color = match format::battery_level(mv) {
                         BatteryLevel::Critical => theme.danger,
                         BatteryLevel::Low => theme.warning,
                         BatteryLevel::Normal => muted,
                     };
 
-                    (format!(" · {pct}%"), color)
+                    (tier.icon(), format!("{pct}%"), color)
                 });
 
-                (theme.success, "Connected".to_string(), battery)
+                (
+                    pill.bg,
+                    pill.border,
+                    pill.fg,
+                    false,
+                    "Connected".to_string(),
+                    battery,
+                )
             }
-            ConnState::Connecting => (theme.warning, "Connecting…".to_string(), None),
-            ConnState::Failed(reason) => (theme.danger, format!("Failed: {reason}"), None),
-            ConnState::Disconnected => (muted, "Disconnected".to_string(), None),
+            ConnState::Connecting => {
+                let pill = format::pill_colors(theme.warning, card_bg);
+
+                (
+                    pill.bg,
+                    pill.border,
+                    pill.fg,
+                    true,
+                    "Connecting…".to_string(),
+                    None,
+                )
+            }
+            ConnState::Failed(reason) => {
+                let pill = format::pill_colors(theme.danger, card_bg);
+
+                (
+                    pill.bg,
+                    pill.border,
+                    pill.fg,
+                    false,
+                    format!("Failed: {reason}"),
+                    None,
+                )
+            }
+            ConnState::Disconnected => (
+                theme.muted,
+                theme.border,
+                muted,
+                false,
+                "Disconnected".to_string(),
+                None,
+            ),
         };
         let target_tab = match &state {
             ConnState::Connected(_) => SettingsTab::Device,
@@ -265,17 +370,22 @@ impl Sidebar {
         let tip = label.clone();
         let ui_chip = self.ui.clone();
         let session_reconnect = ui.session.clone();
+        let warning = theme.warning;
 
         div()
             .id("conn-chip")
             .test_support()
             .flex_none()
+            .mx(px(8.))
+            .my(px(8.))
+            .p(px(10.))
+            .rounded(px(10.))
+            .bg(card_bg)
+            .border_1()
+            .border_color(theme.border)
             .flex()
             .items_center()
             .gap(px(10.))
-            .p(px(12.))
-            .border_b_1()
-            .border_color(theme.border)
             .cursor_pointer()
             .hover(move |s| s.bg(hover_bg))
             .on_click(move |_, _, cx| {
@@ -287,7 +397,26 @@ impl Sidebar {
 
                 Tooltip::element(move |_, _| views::text(tip.clone())).build(window, cx)
             })
-            .child(div().flex_none().size(px(10.)).rounded_full().bg(dot_color))
+            .child(
+                div()
+                    .flex_none()
+                    .size(px(28.))
+                    .rounded(px(8.))
+                    .bg(badge_bg)
+                    .border_1()
+                    .border_color(badge_border)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(if connecting {
+                        Spinner::new().xsmall().color(warning).into_any_element()
+                    } else {
+                        views::extra_icon(transport_icon(transport))
+                            .with_size(px(14.))
+                            .text_color(badge_fg)
+                            .into_any_element()
+                    }),
+            )
             .child(
                 div()
                     .flex_1()
@@ -308,16 +437,26 @@ impl Sidebar {
                             .test_support()
                             .flex()
                             .items_center()
+                            .gap(px(3.))
                             .min_w_0()
                             .text_size(views::TEXT_CAPTION)
                             .text_color(muted)
                             .child(div().min_w_0().truncate().child(views::text(label)))
-                            .when_some(battery, |d, (suffix, color)| {
+                            .when_some(battery, |d, (icon_name, pct_text, color)| {
                                 d.child(
                                     div()
                                         .flex_none()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(3.))
                                         .text_color(color)
-                                        .child(views::text(suffix)),
+                                        .child(views::text("·"))
+                                        .child(
+                                            views::extra_icon(icon_name)
+                                                .with_size(px(13.))
+                                                .text_color(color),
+                                        )
+                                        .child(views::text(pct_text)),
                                 )
                             }),
                     ),
@@ -361,19 +500,57 @@ impl Sidebar {
         let active_bg = theme.list_active;
         let hover_bg = theme.list_hover;
         let muted = theme.muted_foreground;
+        let primary = theme.primary;
         let badge_bg = theme.primary;
         let badge_fg = theme.primary_foreground;
+        let row_surface = if selected { active_bg } else { theme.sidebar };
         let ui_select = self.ui.clone();
         let row_id = views::keyed_id("thread-row", key.clone());
         let muted_id = views::keyed_id("muted", key);
+        let leading: AnyElement = match &summary.thread {
+            ThreadId::Channel(idx) => {
+                let icon_name = if *idx == 0 {
+                    AssetIconName::Radio
+                } else if summary.title.starts_with('#') {
+                    AssetIconName::Hash
+                } else {
+                    AssetIconName::Lock
+                };
+                let accent = views::categorical_color(&summary.title, theme);
+                let pill = format::pill_colors(accent, row_surface);
+
+                div()
+                    .flex_none()
+                    .size(px(24.))
+                    .rounded(px(6.))
+                    .bg(pill.bg)
+                    .border_1()
+                    .border_color(pill.border)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        views::extra_icon(icon_name)
+                            .with_size(px(13.))
+                            .text_color(pill.fg),
+                    )
+                    .into_any_element()
+            }
+            ThreadId::Contact(_) => {
+                views::monogram_avatar(&summary.title, 26., row_surface, cx).into_any_element()
+            }
+        };
 
         div()
             .id(row_id)
             .test_support()
             .aria_label(summary.title.clone())
             .aria_selected(selected)
+            .relative()
+            .flex_none()
             .w_full()
-            .px(px(8.))
+            .pl(px(10.))
+            .pr(px(8.))
             .py(px(7.))
             .rounded(views::RADIUS_CONTROL)
             .cursor_pointer()
@@ -400,87 +577,113 @@ impl Sidebar {
                 }),
             )
             .flex()
-            .flex_col()
-            .gap(px(2.))
+            .items_center()
+            .gap(px(8.))
+            .when(selected, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .left(px(2.))
+                        .top_0()
+                        .bottom_0()
+                        .flex()
+                        .items_center()
+                        .child(div().w(px(3.)).h(px(20.)).rounded_full().bg(primary)),
+                )
+            })
+            .child(leading)
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
                     .flex()
-                    .items_center()
-                    .gap(px(8.))
+                    .flex_col()
+                    .gap(px(2.))
                     .child(
                         div()
-                            .flex_1()
-                            .min_w_0()
                             .flex()
                             .items_center()
-                            .gap(px(4.))
-                            .font_weight(if unread > 0 {
-                                FontWeight::BOLD
-                            } else {
-                                FontWeight::SEMIBOLD
-                            })
-                            .child(div().min_w_0().truncate().child(views::text(summary.title)))
-                            .when(notify == NotifyMode::Mute, |d| {
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .font_weight(if unread > 0 {
+                                        FontWeight::BOLD
+                                    } else {
+                                        FontWeight::SEMIBOLD
+                                    })
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .child(views::text(summary.title)),
+                                    )
+                                    .when(notify == NotifyMode::Mute, |d| {
+                                        d.child(
+                                            div()
+                                                .id(muted_id)
+                                                .test_support()
+                                                .flex_none()
+                                                .opacity(0.6)
+                                                .aria_description("Muted")
+                                                .tooltip(|window, cx| {
+                                                    Tooltip::element(|_, _| views::text("Muted"))
+                                                        .build(window, cx)
+                                                })
+                                                .child(
+                                                    views::extra_icon(AssetIconName::BellOff)
+                                                        .with_size(px(14.))
+                                                        .text_color(muted),
+                                                ),
+                                        )
+                                    }),
+                            )
+                            .when(!time.is_empty(), |d| {
                                 d.child(
                                     div()
-                                        .id(muted_id)
-                                        .test_support()
                                         .flex_none()
-                                        .opacity(0.6)
-                                        .aria_description("Muted")
-                                        .tooltip(|window, cx| {
-                                            Tooltip::element(|_, _| views::text("Muted"))
-                                                .build(window, cx)
-                                        })
-                                        .child(
-                                            views::extra_icon(AssetIconName::BellOff)
-                                                .with_size(px(14.))
-                                                .text_color(muted),
-                                        ),
+                                        .text_size(views::TEXT_CAPTION)
+                                        .text_color(muted)
+                                        .child(views::text(time)),
                                 )
                             }),
                     )
-                    .when(!time.is_empty(), |d| {
-                        d.child(
-                            div()
-                                .flex_none()
-                                .text_size(views::TEXT_CAPTION)
-                                .text_color(muted)
-                                .child(views::text(time)),
-                        )
-                    }),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
                     .child(
                         div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_size(views::TEXT_CAPTION)
-                            .text_color(muted)
-                            .truncate()
-                            .when(!preview.is_empty(), |d| d.child(views::text(preview))),
-                    )
-                    .when(unread > 0, |d| {
-                        d.child(
-                            div()
-                                .flex_none()
-                                .min_w(px(18.))
-                                .px(px(6.))
-                                .rounded(px(9.))
-                                .bg(badge_bg)
-                                .text_color(badge_fg)
-                                .text_size(views::TEXT_EYEBROW)
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(views::text(unread.to_string())),
-                        )
-                    }),
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(views::TEXT_CAPTION)
+                                    .text_color(muted)
+                                    .truncate()
+                                    .when(!preview.is_empty(), |d| d.child(views::text(preview))),
+                            )
+                            .when(unread > 0, |d| {
+                                d.child(
+                                    div()
+                                        .flex_none()
+                                        .min_w(px(18.))
+                                        .px(px(6.))
+                                        .rounded(px(9.))
+                                        .bg(badge_bg)
+                                        .text_color(badge_fg)
+                                        .text_size(views::TEXT_EYEBROW)
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(views::text(unread.to_string())),
+                                )
+                            }),
+                    ),
             )
     }
 
@@ -560,7 +763,6 @@ impl Sidebar {
             .min_h_0()
             .overflow_y_scroll()
             .track_scroll(&self.threads_scroll)
-            .vertical_scrollbar(&self.threads_scroll)
             .px(px(8.))
             .py(px(4.))
             .flex()
@@ -568,19 +770,14 @@ impl Sidebar {
             .when(has_node, |d| {
                 d.child(
                     div()
+                        .flex_none()
                         .flex()
                         .items_center()
                         .gap(px(4.))
                         .px(px(8.))
-                        .pt(px(12.))
+                        .pt(px(8.))
                         .pb(px(4.))
-                        .child(
-                            div()
-                                .flex_1()
-                                .text_size(views::TEXT_EYEBROW)
-                                .text_color(muted)
-                                .child(views::text("Channels")),
-                        )
+                        .child(div().flex_1().child(views::eyebrow("Channels", cx)))
                         .child(views::labelled(
                             Button::new("mark-all-read")
                                 .text()
@@ -614,17 +811,17 @@ impl Sidebar {
                 .children(channel_rows)
                 .child(
                     div()
+                        .flex_none()
                         .px(px(8.))
                         .pt(px(12.))
                         .pb(px(4.))
-                        .text_size(views::TEXT_EYEBROW)
-                        .text_color(muted)
-                        .child(views::text("Direct messages")),
+                        .child(views::eyebrow("Direct messages", cx)),
                 )
                 .children(direct_rows)
                 .when(archived_count > 0, |d| {
                     d.child(
                         div()
+                            .flex_none()
                             .px(px(8.))
                             .pt(px(12.))
                             .pb(px(4.))
@@ -650,6 +847,7 @@ impl Sidebar {
                     div()
                         .id("side-empty")
                         .test_support()
+                        .flex_none()
                         .px(px(8.))
                         .py(px(24.))
                         .flex()
@@ -672,12 +870,16 @@ impl Sidebar {
                         )),
                 )
             })
+            .vertical_scrollbar(&self.threads_scroll)
     }
 
     /// Renders the Contacts and Settings footer buttons.
     fn render_footer(&self, cx: &App) -> impl IntoElement {
         let view = self.ui.read(cx).view.clone();
-        let border = cx.theme().border;
+        let theme = cx.theme();
+        let border = theme.border;
+        let contacts_tint = theme.blue;
+        let settings_tint = theme.cyan;
         let ui_contacts = self.ui.clone();
         let ui_settings = self.ui.clone();
         let settings_tip = format!("Settings ({})", format::chord(","));
@@ -699,7 +901,7 @@ impl Sidebar {
                     matches!(view, View::Contacts),
                     cx,
                 )
-                .icon(views::extra_icon(AssetIconName::Users))
+                .icon(views::extra_icon(AssetIconName::Users).text_color(contacts_tint))
                 .on_click(move |_, _, cx| {
                     ui_contacts.update(cx, |ui, cx| {
                         ui.view = View::Contacts;
@@ -714,7 +916,7 @@ impl Sidebar {
                     matches!(view, View::Settings(_)),
                     cx,
                 )
-                .icon(IconName::Settings)
+                .icon(Icon::new(IconName::Settings).text_color(settings_tint))
                 .tooltip(settings_tip)
                 .on_click(move |_, _, cx| {
                     ui_settings.update(cx, |ui, cx| {
@@ -728,7 +930,9 @@ impl Sidebar {
     fn render_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (thread, x, y, current, archived) = self.menu.clone()?;
         let focus_handle = self.menu_focus.as_ref()?.clone();
-        let border = cx.theme().border;
+        let theme = cx.theme();
+        let border = theme.border;
+        let muted = theme.muted_foreground;
         let archive_thread = match &thread {
             ThreadId::Contact(_) => Some(thread.clone()),
             ThreadId::Channel(_) => None,
@@ -751,24 +955,38 @@ impl Sidebar {
         let read_thread = thread.clone();
 
         items.push(
-            menu_button("menu-mark-read", "Mark as read", false)
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.ui.update(cx, |ui, cx| ui.mark_read(&read_thread, cx));
-                    this.close_menu(window, cx);
-                }))
-                .into_any_element(),
+            menu_button(
+                "menu-mark-read",
+                "Mark as read",
+                false,
+                views::extra_icon(AssetIconName::CheckCheck)
+                    .with_size(px(14.))
+                    .text_color(muted),
+            )
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.ui.update(cx, |ui, cx| ui.mark_read(&read_thread, cx));
+                this.close_menu(window, cx);
+            }))
+            .into_any_element(),
         );
 
         let unread_thread = thread.clone();
 
         items.push(
-            menu_button("menu-mark-unread", "Mark as unread", false)
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.ui
-                        .update(cx, |ui, cx| ui.mark_unread(&unread_thread, cx));
-                    this.close_menu(window, cx);
-                }))
-                .into_any_element(),
+            menu_button(
+                "menu-mark-unread",
+                "Mark as unread",
+                false,
+                views::extra_icon(AssetIconName::Bell)
+                    .with_size(px(14.))
+                    .text_color(muted),
+            )
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.ui
+                    .update(cx, |ui, cx| ui.mark_unread(&unread_thread, cx));
+                this.close_menu(window, cx);
+            }))
+            .into_any_element(),
         );
         items.push(menu_sep(border));
 
@@ -779,17 +997,28 @@ impl Sidebar {
             } else {
                 label.to_string()
             };
+            let mode_icon = match mode {
+                NotifyMode::Mute => AssetIconName::BellOff,
+                NotifyMode::Default | NotifyMode::All => AssetIconName::Bell,
+            };
             let mode_thread = thread.clone();
             let check_id = views::keyed_id("menu-check", label);
-            let btn = menu_button(views::keyed_id("menu-mode", label), display, checked)
-                .when(checked, |b| {
-                    b.child(div().id(check_id).test_support().absolute().size_0())
-                })
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.ui
-                        .update(cx, |ui, cx| ui.set_notify(&mode_thread, mode, cx));
-                    this.close_menu(window, cx);
-                }));
+            let btn = menu_button(
+                views::keyed_id("menu-mode", label),
+                display,
+                checked,
+                views::extra_icon(mode_icon)
+                    .with_size(px(14.))
+                    .text_color(muted),
+            )
+            .when(checked, |b| {
+                b.child(div().id(check_id).test_support().absolute().size_0())
+            })
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.ui
+                    .update(cx, |ui, cx| ui.set_notify(&mode_thread, mode, cx));
+                this.close_menu(window, cx);
+            }));
 
             items.push(btn.into_any_element());
         }
@@ -799,23 +1028,37 @@ impl Sidebar {
 
             if archived {
                 items.push(
-                    menu_button("menu-unarchive", "Unarchive", false)
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.ui
-                                .update(cx, |ui, cx| ui.unarchive(&archive_thread, cx));
-                            this.close_menu(window, cx);
-                        }))
-                        .into_any_element(),
+                    menu_button(
+                        "menu-unarchive",
+                        "Unarchive",
+                        false,
+                        views::extra_icon(AssetIconName::ArchiveRestore)
+                            .with_size(px(14.))
+                            .text_color(muted),
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.ui
+                            .update(cx, |ui, cx| ui.unarchive(&archive_thread, cx));
+                        this.close_menu(window, cx);
+                    }))
+                    .into_any_element(),
                 );
             } else {
                 items.push(
-                    menu_button("menu-archive", "Archive", false)
-                        .tooltip("Hide until the next message; the history stays")
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.ui.update(cx, |ui, cx| ui.archive(&archive_thread, cx));
-                            this.close_menu(window, cx);
-                        }))
-                        .into_any_element(),
+                    menu_button(
+                        "menu-archive",
+                        "Archive",
+                        false,
+                        views::extra_icon(AssetIconName::Archive)
+                            .with_size(px(14.))
+                            .text_color(muted),
+                    )
+                    .tooltip("Hide until the next message; the history stays")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.ui.update(cx, |ui, cx| ui.archive(&archive_thread, cx));
+                        this.close_menu(window, cx);
+                    }))
+                    .into_any_element(),
                 );
             }
         }
@@ -861,13 +1104,19 @@ fn row_preview(summary: &ThreadSummary) -> String {
 }
 
 /// A left-aligned menu item button whose visible text is recorded for UI tests.
-fn menu_button(id: impl Into<ElementId>, label: impl Into<SharedString>, bold: bool) -> Button {
+fn menu_button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    bold: bool,
+    icon: Icon,
+) -> Button {
     let label: SharedString = label.into();
 
     Button::new(id)
         .ghost()
         .small()
         .w_full()
+        .icon(icon)
         .when(bold, |b| b.font_weight(FontWeight::SEMIBOLD))
         .accessibility_label(label.clone())
         .child(
@@ -1011,6 +1260,30 @@ mod tests {
                 row_preview(&summary(ThreadId::Channel(0), Some("Alice"), Some(""))),
                 ""
             );
+        }
+    }
+
+    mod sidebar_contacts_search_settings_craft {
+        use super::*;
+
+        #[test]
+        fn battery_icon_tier_maps_all_thresholds() {
+            assert_eq!(battery_icon_tier(0), BatteryIconTier::Critical);
+            assert_eq!(battery_icon_tier(14), BatteryIconTier::Critical);
+            assert_eq!(battery_icon_tier(15), BatteryIconTier::Low);
+            assert_eq!(battery_icon_tier(39), BatteryIconTier::Low);
+            assert_eq!(battery_icon_tier(40), BatteryIconTier::Medium);
+            assert_eq!(battery_icon_tier(74), BatteryIconTier::Medium);
+            assert_eq!(battery_icon_tier(75), BatteryIconTier::Full);
+            assert_eq!(battery_icon_tier(100), BatteryIconTier::Full);
+
+            assert_eq!(
+                BatteryIconTier::Critical.icon(),
+                AssetIconName::BatteryWarning
+            );
+            assert_eq!(BatteryIconTier::Low.icon(), AssetIconName::BatteryLow);
+            assert_eq!(BatteryIconTier::Medium.icon(), AssetIconName::BatteryMedium);
+            assert_eq!(BatteryIconTier::Full.icon(), AssetIconName::BatteryFull);
         }
     }
 }

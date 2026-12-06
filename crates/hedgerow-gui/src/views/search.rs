@@ -1,18 +1,22 @@
 //! The message search results shown in the main region.
 
 use gpui_kit::{
-    Context, Entity, FontWeight, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
-    Render, ScrollHandle, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
-    TestSupportExt as _, Window,
-    component::{ActiveTheme as _, scroll::ScrollableElement as _},
+    AnyElement, App, Context, Entity, FontWeight, Hsla, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, ScrollHandle, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Task, TestSupportExt as _, Window,
+    assets::IconName as AssetIconName,
+    component::{
+        ActiveTheme as _, Icon, IconName, Sizable as _, scroll::ScrollableElement as _,
+        skeleton::Skeleton,
+    },
     div,
     prelude::FluentBuilder as _,
     px,
 };
-use hedgerow_core::model::{Channel, Message, SearchSnapshot};
+use hedgerow_core::model::{Channel, Message, SearchSnapshot, ThreadId};
 
 use crate::app::{ChatTarget, Ui, View};
-use crate::format;
+use crate::format::{self, PillColors};
 use crate::views;
 
 /// How many results the list shows at most.
@@ -285,19 +289,31 @@ impl Render for Search {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let now = self.ui.read(cx).now;
         let searching = matches!(self.state, SearchState::Loading { .. });
-        let detail = if searching && !self.has_loaded_once {
+        let initial_loading = searching && !self.has_loaded_once;
+        let detail = if initial_loading {
             "Searching…".to_string()
         } else {
             result_count(self.hits.len(), &self.loaded_query)
         };
         let empty = !searching && self.hits.is_empty();
         let theme = cx.theme();
+        let bg = theme.background;
+        let empty_bg = theme.secondary;
         let colors = HitColors {
+            bg,
             border: theme.border,
             muted: theme.muted_foreground,
             hover_bg: theme.list_hover,
-            mark_bg: theme.primary.opacity(0.35),
+            mark: format::pill_colors(theme.primary, bg),
         };
+        let hit_rows: Vec<AnyElement> = self
+            .hits
+            .iter()
+            .map(|hit| {
+                render_hit(self.ui.clone(), hit, &self.loaded_query, now, colors, cx)
+                    .into_any_element()
+            })
+            .collect();
 
         div()
             .id("search-results")
@@ -349,11 +365,11 @@ impl Render for Search {
                     .min_h_0()
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
-                    .vertical_scrollbar(&self.scroll)
                     .px(views::GUTTER)
                     .py(px(8.))
                     .flex()
                     .flex_col()
+                    .when(initial_loading, |d| d.child(render_skeleton(colors.border)))
                     .when(empty, |d| {
                         d.child(
                             div()
@@ -361,101 +377,224 @@ impl Render for Search {
                                 .test_support()
                                 .m_auto()
                                 .p(px(24.))
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .gap(px(10.))
                                 .text_color(colors.muted)
+                                .child(
+                                    div()
+                                        .size(px(44.))
+                                        .rounded_full()
+                                        .bg(empty_bg)
+                                        .border_1()
+                                        .border_color(colors.border)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(
+                                            Icon::new(IconName::Search)
+                                                .with_size(px(20.))
+                                                .text_color(colors.muted),
+                                        ),
+                                )
                                 .child(views::text("No messages match")),
                         )
                     })
-                    .children(self.hits.iter().map(|hit| {
-                        render_hit(self.ui.clone(), hit, &self.loaded_query, now, colors)
-                    })),
+                    .children(hit_rows)
+                    .vertical_scrollbar(&self.scroll),
             )
     }
+}
+
+/// Renders four calm placeholder cards while the initial background search
+/// snapshot is in flight.
+fn render_skeleton(border: Hsla) -> impl IntoElement {
+    div()
+        .id("search-skeleton")
+        .test_support()
+        .flex_none()
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .children((0..4usize).map(|ix| {
+            div()
+                .id(("search-skeleton-card", ix))
+                .flex_none()
+                .p(px(10.))
+                .rounded(views::RADIUS_CONTROL)
+                .border_1()
+                .border_color(border)
+                .flex()
+                .items_start()
+                .gap(px(10.))
+                .child(Skeleton::new().flex_none().size(px(26.)).rounded_full())
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(Skeleton::new().w(px(110.)).h(px(12.)).rounded(px(4.)))
+                                .child(
+                                    Skeleton::new()
+                                        .secondary()
+                                        .w(px(56.))
+                                        .h(px(10.))
+                                        .rounded(px(4.)),
+                                ),
+                        )
+                        .child(
+                            Skeleton::new()
+                                .secondary()
+                                .w_full()
+                                .h(px(12.))
+                                .rounded(px(4.)),
+                        ),
+                )
+        }))
 }
 
 /// Pre-resolved theme colours for a search result row.
 #[derive(Clone, Copy)]
 struct HitColors {
+    /// Pane surface background.
+    bg: Hsla,
     /// Bottom hairline colour.
     border: Hsla,
     /// Muted foreground for sender and time.
     muted: Hsla,
     /// Hover background colour.
     hover_bg: Hsla,
-    /// Highlight fill for matched substrings.
-    mark_bg: Hsla,
+    /// Highlight chip colours for matched substrings.
+    mark: PillColors,
 }
 
-/// One result row: thread title, sender, time, and text with matches marked.
-/// Clicking it opens the thread at that message, unless the node or channel it
-/// was drawn for (`hit.target`) has changed.
+/// One result row: leading channel badge or DM monogram, thread title, sender,
+/// time, and text with matches marked. Clicking it opens the thread at that
+/// message, unless the node or channel it was drawn for (`hit.target`) has
+/// changed.
 fn render_hit(
     ui: Entity<Ui>,
     hit: &CachedHit,
     query: &str,
     now: i64,
     colors: HitColors,
+    cx: &App,
 ) -> impl IntoElement {
     let time = format::relative_time(now, format::display_ts(&hit.message));
     let id = hit.message.id;
     let row_key = u64::try_from(id).unwrap_or(0);
     let target = hit.target.clone();
+    let leading: AnyElement = match &hit.message.thread {
+        ThreadId::Channel(idx) => {
+            let icon_name = if *idx == 0 {
+                AssetIconName::Radio
+            } else if hit.title.starts_with('#') {
+                AssetIconName::Hash
+            } else {
+                AssetIconName::Lock
+            };
+            let accent = views::categorical_color(&hit.title, cx.theme());
+            let pill = format::pill_colors(accent, colors.bg);
 
-    div().id(("search-hit-row", row_key)).test_support().child(
-        div()
-            .id("search-hit")
-            .test_support()
-            .w_full()
-            .p(px(8.))
-            .border_b_1()
-            .border_color(colors.border)
-            .cursor_pointer()
-            .hover(move |s| s.bg(colors.hover_bg))
-            .on_click(move |_, _, cx| {
-                ui.update(cx, |ui, cx| ui.open_message(&target, id, cx));
-            })
-            .flex()
-            .flex_col()
-            .gap(px(2.))
-            .child(
-                div()
-                    .flex()
-                    .items_baseline()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(views::text(hit.title.clone())),
-                    )
-                    .when_some(hit.message.sender.as_deref(), |d, sender| {
-                        d.child(
+            div()
+                .flex_none()
+                .size(px(24.))
+                .rounded(px(6.))
+                .bg(pill.bg)
+                .border_1()
+                .border_color(pill.border)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    views::extra_icon(icon_name)
+                        .with_size(px(13.))
+                        .text_color(pill.fg),
+                )
+                .into_any_element()
+        }
+        ThreadId::Contact(_) => {
+            views::monogram_avatar(&hit.title, 26., colors.bg, cx).into_any_element()
+        }
+    };
+
+    div()
+        .id(("search-hit-row", row_key))
+        .test_support()
+        .flex_none()
+        .child(
+            div()
+                .id("search-hit")
+                .test_support()
+                .w_full()
+                .p(px(8.))
+                .border_b_1()
+                .border_color(colors.border)
+                .cursor_pointer()
+                .hover(move |s| s.bg(colors.hover_bg))
+                .on_click(move |_, _, cx| {
+                    ui.update(cx, |ui, cx| ui.open_message(&target, id, cx));
+                })
+                .flex()
+                .items_start()
+                .gap(px(10.))
+                .child(div().flex_none().pt(px(2.)).child(leading))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(
                             div()
-                                .id("result-sender")
-                                .min_w_0()
-                                .text_size(views::TEXT_CAPTION)
-                                .text_color(colors.muted)
-                                .child(marked(sender, query, colors.mark_bg)),
+                                .flex()
+                                .items_baseline()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(views::text(hit.title.clone())),
+                                )
+                                .when_some(hit.message.sender.as_deref(), |d, sender| {
+                                    d.child(
+                                        div()
+                                            .id("result-sender")
+                                            .min_w_0()
+                                            .text_size(views::TEXT_CAPTION)
+                                            .text_color(colors.muted)
+                                            .child(marked(sender, query, colors.mark)),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .ml_auto()
+                                        .text_size(views::TEXT_CAPTION)
+                                        .text_color(colors.muted)
+                                        .child(views::text(time)),
+                                ),
                         )
-                    })
-                    .child(
-                        div()
-                            .flex_none()
-                            .ml_auto()
-                            .text_size(views::TEXT_CAPTION)
-                            .text_color(colors.muted)
-                            .child(views::text(time)),
-                    ),
-            )
-            .child(
-                div()
-                    .id("result-text")
-                    .child(marked(&hit.message.text, query, colors.mark_bg)),
-            ),
-    )
+                        .child(div().id("result-text").child(marked(
+                            &hit.message.text,
+                            query,
+                            colors.mark,
+                        ))),
+                ),
+        )
 }
 
 /// Renders `text` with every match of `query` in a marked `("mark", n)`
-/// segment drawn through [`views::text`].
-fn marked(text: &str, query: &str, mark_bg: Hsla) -> impl IntoElement {
+/// highlight chip drawn through [`views::text`].
+fn marked(text: &str, query: &str, mark: PillColors) -> impl IntoElement {
     let pieces = format::highlight(text, query);
     let mut mark_index = 0usize;
 
@@ -472,8 +611,13 @@ fn marked(text: &str, query: &str, mark_bg: Hsla) -> impl IntoElement {
                 div()
                     .id(("mark", n))
                     .test_support()
-                    .bg(mark_bg)
-                    .rounded(px(2.))
+                    .px(px(3.))
+                    .rounded(px(4.))
+                    .bg(mark.bg)
+                    .border_1()
+                    .border_color(mark.border)
+                    .text_color(mark.fg)
+                    .font_weight(FontWeight::MEDIUM)
                     .child(views::text(piece.to_string()))
                     .into_any_element()
             } else {

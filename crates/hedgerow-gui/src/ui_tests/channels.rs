@@ -620,3 +620,24 @@ fn reopening_channels_starts_a_fresh_form(cx: &mut TestAppContext) {
     choose_select(cx, &f, "new-kind", 1, "Private");
     assert_eq!(value_of(cx, f.window, "new-key"), "");
 }
+
+mod sidebar_contacts_search_settings_craft {
+    use super::*;
+
+    #[gpui_kit::test]
+    fn remove_channel_confirmation_emits_dialog_confirm_danger(cx: &mut TestAppContext) {
+        let f = setup("settings:channels", cx);
+        let remove = button_in(cx, f.window, ("channel-row", 0usize), "Remove");
+
+        click_snapshot(cx, &f, &remove);
+
+        assert!(
+            cx.update_window(f.window, |_, window, _| {
+                window.try_find("dialog-confirm").is_some()
+                    && window.try_find("dialog-confirm-danger").is_some()
+            })
+            .unwrap(),
+            "Remove channel confirmation must emit dialog-confirm-danger"
+        );
+    }
+}

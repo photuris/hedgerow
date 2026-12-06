@@ -1346,3 +1346,29 @@ fn a_successful_apply_ends_the_old_skip_snapshot(cx: &mut TestAppContext) {
         "a pre-Apply skip snapshot hid a new edit after successful Apply"
     );
 }
+
+mod sidebar_contacts_search_settings_craft {
+    use super::*;
+
+    #[gpui_kit::test]
+    fn device_section_eyebrows_and_non_destructive_apply_modal(cx: &mut TestAppContext) {
+        let f = setup("settings:device", cx);
+
+        assert!(has_text(cx, f.window, "SETTINGS"));
+        assert!(has_text(cx, f.window, "RADIO"));
+
+        replace_input(cx, &f, "dev-power", "18");
+
+        let apply = button(cx, f.window, "Apply", false);
+
+        click_snapshot(cx, &f, &apply);
+        assert!(
+            cx.update_window(f.window, |_, window, _| {
+                window.try_find("dialog-confirm").is_some()
+                    && window.try_find("dialog-confirm-danger").is_none()
+            })
+            .unwrap(),
+            "Device Apply confirmation must stay non-destructive (no dialog-confirm-danger)"
+        );
+    }
+}

@@ -14,8 +14,9 @@ use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, FocusHandle, FontWeight,
     InteractiveElement as _, IntoElement, ParentElement as _, Render, ScrollHandle, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _, Window,
+    assets::IconName as AssetIconName,
     component::{
-        ActiveTheme as _, Disableable as _, Sizable as _,
+        ActiveTheme as _, Disableable as _, Icon, Sizable as _, Theme as KitTheme,
         button::{Button, ButtonVariants as _},
         scroll::ScrollableElement as _,
         select::SelectItem,
@@ -58,6 +59,17 @@ fn tab_label(tab: SettingsTab) -> &'static str {
         SettingsTab::Connection => "Connection",
         SettingsTab::Device => "Device",
         SettingsTab::Channels => "Channels",
+    }
+}
+
+/// Semantic tinted leading icon for a settings navigation tab.
+fn tab_icon(tab: SettingsTab, theme: &KitTheme) -> Icon {
+    match tab {
+        SettingsTab::Connection => views::extra_icon(AssetIconName::Plug).text_color(theme.blue),
+        SettingsTab::Device => {
+            views::extra_icon(AssetIconName::SlidersHorizontal).text_color(theme.green)
+        }
+        SettingsTab::Channels => views::extra_icon(AssetIconName::Hash).text_color(theme.magenta),
     }
 }
 
@@ -412,6 +424,7 @@ impl Render for Settings {
                     .border_color(border)
                     .children(TABS.into_iter().map(|t| {
                         let label = tab_label(t);
+                        let icon = tab_icon(t, theme);
                         let ui_tab = self.ui.clone();
 
                         views::nav_button(
@@ -420,6 +433,7 @@ impl Render for Settings {
                             t == tab,
                             cx,
                         )
+                        .icon(icon)
                         .on_click(move |_, _, cx| {
                             ui_tab.update(cx, |ui, cx| {
                                 ui.view = View::Settings(t);
@@ -445,7 +459,6 @@ impl Render for Settings {
                             .min_h_0()
                             .overflow_y_scroll()
                             .track_scroll(&self.scroll)
-                            .vertical_scrollbar(&self.scroll)
                             .child(
                                 div()
                                     .w_full()
@@ -461,7 +474,8 @@ impl Render for Settings {
                                             .child(views::text(tab_label(tab))),
                                     )
                                     .child(page_content),
-                            ),
+                            )
+                            .vertical_scrollbar(&self.scroll),
                     )
                     .child(
                         div()
