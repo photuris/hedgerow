@@ -597,6 +597,14 @@ mod store_perf_and_fts_contract {
         assert_eq!(store.search(NODE, "Nova", 10).unwrap().len(), 1);
 
         // Post-migration UPDATE trigger removes old terms and indexes new terms.
+        let fts_match_count = |term: &str| -> i64 {
+            conn.query_row(
+                "SELECT count(*) FROM messages_fts WHERE messages_fts MATCH ?1",
+                params![term],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
         conn.execute(
             "UPDATE messages SET sender = 'Orion', text = 'revised solar reading' WHERE id = ?1",
             params![inserted_id],
@@ -604,14 +612,20 @@ mod store_perf_and_fts_contract {
         .unwrap();
         assert!(store.search(NODE, "telemetry", 10).unwrap().is_empty());
         assert!(store.search(NODE, "Nova", 10).unwrap().is_empty());
+        assert_eq!(fts_match_count("\"telemetry\""), 0);
+        assert_eq!(fts_match_count("\"Nova\""), 0);
         assert_eq!(store.search(NODE, "solar", 10).unwrap().len(), 1);
         assert_eq!(store.search(NODE, "Orion", 10).unwrap().len(), 1);
+        assert_eq!(fts_match_count("\"solar\""), 1);
+        assert_eq!(fts_match_count("\"Orion\""), 1);
 
         // Post-migration DELETE trigger removes deleted row from FTS5.
         conn.execute("DELETE FROM messages WHERE id = ?1", params![inserted_id])
             .unwrap();
         assert!(store.search(NODE, "solar", 10).unwrap().is_empty());
         assert!(store.search(NODE, "Orion", 10).unwrap().is_empty());
+        assert_eq!(fts_match_count("\"solar\""), 0);
+        assert_eq!(fts_match_count("\"Orion\""), 0);
 
         // Warm reopen skips write DDL and succeeds even while another connection
         // holds an active BEGIN IMMEDIATE write lock.
