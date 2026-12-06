@@ -4,6 +4,7 @@ use gpui_kit::{
     App, AppContext as _, Context, Entity, EntityInputHandler as _, FontWeight,
     InteractiveElement as _, IntoElement, ParentElement as _, Render, Styled as _, Subscription,
     TestSupportExt as _, Window,
+    assets::IconName as AssetIconName,
     component::{
         ActiveTheme as _, Disableable as _, Sizable as _,
         button::{Button, ButtonVariants as _},
@@ -11,7 +12,7 @@ use gpui_kit::{
     },
     div,
     prelude::FluentBuilder as _,
-    px,
+    px, relative,
 };
 use hedgerow_core::model::{DeviceInfo, ThreadId};
 use hedgerow_core::session::{Command, ConnState, Guard};
@@ -29,6 +30,35 @@ const COMPOSER_MAX_H: f32 = 140.;
 
 /// Vertical padding plus 1 px top/bottom border of a small kit `Textarea`.
 const TEXTAREA_CHROME_PX: f32 = 6.;
+
+/// Visual tier for the composer's LoRa byte-budget micro-meter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MeterLevel {
+    /// Within comfortable budget or empty.
+    Normal,
+    /// At or above 85% of the byte budget, still within the limit.
+    Warn,
+    /// Over the byte budget.
+    Over,
+}
+
+/// Maps `(used, max)` message bytes to a [`MeterLevel`].
+///
+/// Returns [`MeterLevel::Over`] whenever `used > max` (including `max == 0 &&
+/// used > 0`), [`MeterLevel::Normal`] when `used == 0`, [`MeterLevel::Warn`]
+/// when `used * 100 >= max * 85` (and `used <= max`), and
+/// [`MeterLevel::Normal`] otherwise.
+pub(crate) fn meter_level(used: usize, max: usize) -> MeterLevel {
+    if used > max {
+        MeterLevel::Over
+    } else if used == 0 {
+        MeterLevel::Normal
+    } else if used.saturating_mul(100) >= max.saturating_mul(85) {
+        MeterLevel::Warn
+    } else {
+        MeterLevel::Normal
+    }
+}
 
 /// What a send from the composer needs to stay true: the node and, for a
 /// channel thread, the secret in its slot, as the chat was opened with them.
@@ -349,8 +379,10 @@ impl Render for Composer {
         let max = text::max_text_bytes(&self.target.thread, &device_name);
         let body = self.text.trim();
         let used = body.len();
-        let over = used > max;
+        let level = meter_level(used, max);
+        let over = level == MeterLevel::Over;
         let can_send = connected && !body.is_empty() && !over;
+        let ratio = (used as f32 / max.max(1) as f32).clamp(0.0, 1.0);
         let placeholder = if connected {
             "Message"
         } else {
@@ -358,8 +390,22 @@ impl Render for Composer {
         };
         let theme = cx.theme();
         let border = theme.border;
+        let secondary = theme.secondary;
         let muted = theme.muted_foreground;
+        let primary = theme.primary;
+        let warning = theme.warning;
         let danger = theme.danger;
+        let mono_font = theme.mono_font_family.clone();
+        let meter_color = match level {
+            MeterLevel::Normal => primary,
+            MeterLevel::Warn => warning,
+            MeterLevel::Over => danger,
+        };
+        let counter_color = match level {
+            MeterLevel::Normal => muted,
+            MeterLevel::Warn => warning,
+            MeterLevel::Over => danger,
+        };
 
         div()
             .id("composer-box")
@@ -369,65 +415,118 @@ impl Render for Composer {
             .border_color(border)
             .px(views::GUTTER)
             .py(px(10.))
-            .flex()
-            .flex_col()
-            .gap(px(6.))
             .child(
                 div()
+                    .bg(secondary)
+                    .border_1()
+                    .border_color(border)
+                    .rounded(views::RADIUS_CARD)
+                    .px(px(10.))
+                    .py(px(8.))
                     .flex()
-                    .items_end()
-                    .gap(px(8.))
+                    .flex_col()
+                    .gap(px(6.))
                     .child(
                         div()
-                            .id("composer")
-                            .test_support()
-                            .flex_1()
-                            .min_w_0()
+                            .flex()
+                            .items_end()
+                            .gap(px(8.))
                             .child(
-                                Textarea::new(&self.input)
-                                    .accessibility_id("composer")
-                                    .aria_label(placeholder)
+                                div()
+                                    .id("composer")
+                                    .test_support()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        Textarea::new(&self.input)
+                                            .accessibility_id("composer")
+                                            .aria_label(placeholder)
+                                            .small()
+                                            .disabled(!connected)
+                                            .w_full()
+                                            .min_h(views::CONTROL_H)
+                                            .max_h(px(COMPOSER_MAX_H)),
+                                    ),
+                            )
+                            .child(views::labelled(
+                                Button::new("composer-send")
+                                    .primary()
                                     .small()
-                                    .disabled(!connected)
-                                    .w_full()
-                                    .min_h(views::CONTROL_H)
-                                    .max_h(px(COMPOSER_MAX_H)),
+                                    .icon(views::extra_icon(AssetIconName::Send))
+                                    .label("Send")
+                                    .disabled(!can_send)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.send(window, cx);
+                                    })),
+                                "Send",
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("composer-meter")
+                            .test_support()
+                            .w_full()
+                            .h(px(2.))
+                            .rounded_full()
+                            .bg(border)
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(relative(ratio))
+                                    .rounded_full()
+                                    .bg(meter_color),
                             ),
                     )
-                    .child(views::labelled(
-                        Button::new("composer-send")
-                            .primary()
-                            .small()
-                            .label("Send")
-                            .disabled(!can_send)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.send(window, cx);
-                            })),
-                        "Send",
-                    )),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.))
-                    .text_size(views::TEXT_CAPTION)
                     .child(
                         div()
-                            .text_color(muted)
-                            .truncate()
-                            .child(views::text("Enter to send · Shift+Enter for newline")),
-                    )
-                    .child(
-                        div()
-                            .id("composer-counter")
-                            .test_support()
-                            .flex_none()
-                            .text_color(if over { danger } else { muted })
-                            .when(over, |d| d.font_weight(FontWeight::SEMIBOLD))
-                            .child(views::text(format!("{used}/{max}"))),
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .text_size(views::TEXT_CAPTION)
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .text_color(muted)
+                                    .child(views::kbd_badge("Enter", cx))
+                                    .child(views::text("send"))
+                                    .child(views::text("·"))
+                                    .child(views::kbd_badge("Shift+Enter", cx))
+                                    .child(views::text("newline")),
+                            )
+                            .child(
+                                div()
+                                    .id("composer-counter")
+                                    .test_support()
+                                    .flex_none()
+                                    .font_family(mono_font)
+                                    .text_color(counter_color)
+                                    .when(level != MeterLevel::Normal, |d| {
+                                        d.font_weight(FontWeight::SEMIBOLD)
+                                    })
+                                    .child(views::text(format!("{used}/{max}"))),
+                            ),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    mod chat_craft_and_perf {
+        use super::super::{MeterLevel, meter_level};
+
+        #[test]
+        fn meter_level_thresholds() {
+            assert_eq!(meter_level(0, 0), MeterLevel::Normal);
+            assert_eq!(meter_level(1, 0), MeterLevel::Over);
+            assert_eq!(meter_level(84, 100), MeterLevel::Normal);
+            assert_eq!(meter_level(85, 100), MeterLevel::Warn);
+            assert_eq!(meter_level(100, 100), MeterLevel::Warn);
+            assert_eq!(meter_level(101, 100), MeterLevel::Over);
+        }
     }
 }

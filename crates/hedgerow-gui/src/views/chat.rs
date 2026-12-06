@@ -4,6 +4,7 @@ use std::cell::Cell;
 use std::collections::HashMap;
 #[cfg(test)]
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::NaiveDate;
@@ -12,8 +13,9 @@ use gpui_kit::{
     InteractiveElement as _, IntoElement, ListAlignment, ListOffset, ListState, MouseButton,
     ParentElement as _, Pixels, Render, RenderOnce, SharedString, StatefulInteractiveElement as _,
     Styled as _, Subscription, Task, TestSupportExt as _, Window,
+    assets::IconName as AssetIconName,
     component::{
-        ActiveTheme as _, Sizable as _,
+        ActiveTheme as _, Sizable as _, Theme as KitTheme,
         button::{Button, ButtonVariants as _},
         scroll::ScrollableElement as _,
         tooltip::Tooltip,
@@ -22,13 +24,19 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     px, relative,
 };
-use hedgerow_core::model::{DeliveryStatus, Direction, Message, ThreadId};
+use hedgerow_core::model::{
+    Channel, DeliveryStatus, Direction, Message, MessagePage, NotifyMode, StoreRevisionsSnapshot,
+    ThreadId,
+};
 use hedgerow_core::session::{Command, Guard};
 use hedgerow_core::store::Store;
+use hedgerow_core::text;
 
 use super::composer::Composer;
-use crate::app::{ChatTarget, Ui, View, should_mark_read, window_focused};
-use crate::format::{self, NameColors};
+use crate::app::{
+    ChatCacheEntry, ChatCacheHeader, ChatTarget, Ui, View, should_mark_read, window_focused,
+};
+use crate::format::{self, BubbleColors};
 use crate::views::{
     self,
     layers::{LayerStack, PRIORITY_MSG_MENU},
@@ -44,30 +52,52 @@ const FLASH: Duration = Duration::from_secs(2);
 /// Extra vertical overdraw measured above and below the message viewport.
 const LIST_OVERDRAW: Pixels = px(400.);
 
-/// Title and detail line of a thread header.
-#[derive(Clone, Debug, PartialEq)]
-struct Header {
-    /// Channel or contact name.
-    title: String,
-    /// For contacts: type and route.
-    detail: Option<String>,
+/// `Public`, `Hashtag` (secret derived from `#name`), or `Private`.
+fn channel_kind(ch: &Channel) -> &'static str {
+    if ch.secret == text::PUBLIC_CHANNEL_SECRET {
+        "Public"
+    } else if text::hashtag_secret(&ch.name).is_ok_and(|secret| secret == ch.secret) {
+        "Hashtag"
+    } else {
+        "Private"
+    }
+}
+
+/// Domain revision governing a thread's header metadata: `channels` for
+/// channel threads and `contacts` for direct threads.
+fn header_rev(revs: &StoreRevisionsSnapshot, thread: &ThreadId) -> u64 {
+    match thread {
+        ThreadId::Channel(_) => revs.channels,
+        ThreadId::Contact(_) => revs.contacts,
+    }
 }
 
 /// Looks up the header of `thread` on `node` via single-row indexed queries.
-fn header_for(store: &Store, node: &str, thread: &ThreadId) -> Header {
+fn header_for(store: &Store, node: &str, thread: &ThreadId) -> ChatCacheHeader {
     match thread {
         ThreadId::Channel(idx) => {
-            let name = store
-                .channel(node, *idx)
-                .unwrap_or_else(|e| {
-                    tracing::warn!("read channel {idx}: {e}");
-                    None
-                })
-                .map_or_else(|| format!("Channel {idx}"), |c| c.name);
+            let channel = store.channel(node, *idx).unwrap_or_else(|e| {
+                tracing::warn!("read channel {idx}: {e}");
+                None
+            });
 
-            Header {
-                title: name,
-                detail: None,
+            match channel {
+                Some(c) => {
+                    let kind = channel_kind(&c);
+
+                    ChatCacheHeader {
+                        title: c.name,
+                        detail: Some(format!("{kind} · Slot {idx}")),
+                        channel_slot: Some(*idx),
+                        channel_kind: Some(kind),
+                    }
+                }
+                None => ChatCacheHeader {
+                    title: format!("Channel {idx}"),
+                    detail: None,
+                    channel_slot: Some(*idx),
+                    channel_kind: None,
+                },
             }
         }
         ThreadId::Contact(prefix) => {
@@ -77,49 +107,105 @@ fn header_for(store: &Store, node: &str, thread: &ThreadId) -> Header {
             });
 
             match contact {
-                Some(c) => Header {
+                Some(c) => ChatCacheHeader {
+                    title: c.name,
                     detail: Some(format!(
                         "{} · {}",
                         c.kind.label(),
                         format::path_label(c.path_len)
                     )),
-                    title: c.name,
+                    channel_slot: None,
+                    channel_kind: None,
                 },
-                None => Header {
+                None => ChatCacheHeader {
                     title: prefix.clone(),
                     detail: None,
+                    channel_slot: None,
+                    channel_kind: None,
                 },
             }
         }
     }
 }
 
-/// The newest messages of `thread` on `node`: at least `limit` of them, and
-/// when `reveal` names a message, enough to include it. The count doubles
-/// until the oldest loaded message is no newer than `reveal` or the thread
-/// is exhausted, and `limit` keeps the final count so later reloads still
-/// include the message.
-fn load_messages(
+/// Loads the newest page of `thread` on `node` in a single SQLite read
+/// transaction. When `reveal` names a message, `limit` doubles until the
+/// oldest loaded message is no newer than `reveal` or no older rows remain,
+/// keeping the expanded `limit` so later reloads still include the message.
+fn load_page(
     store: &Store,
     node: &str,
     thread: &ThreadId,
     reveal: Option<i64>,
     limit: &Cell<u32>,
-) -> Vec<Message> {
+) -> MessagePage {
     loop {
         let wanted = limit.get();
-        let messages = store.messages(node, thread, wanted).unwrap_or_else(|e| {
-            tracing::warn!("read messages: {e}");
-            Vec::new()
-        });
-        let exhausted = u32::try_from(messages.len()).is_ok_and(|n| n < wanted);
-        let reaches = reveal.is_none_or(|id| messages.first().is_some_and(|m| m.id <= id));
+        let page = store
+            .messages_page(node, thread, wanted)
+            .unwrap_or_else(|e| {
+                tracing::warn!("read messages: {e}");
+                MessagePage {
+                    messages: Vec::new(),
+                    has_older: false,
+                }
+            });
+        let reaches = reveal.is_none_or(|id| page.messages.first().is_some_and(|m| m.id <= id));
 
-        if exhausted || reaches {
-            return messages;
+        if !page.has_older || reaches {
+            return page;
         }
 
-        limit.set(wanted.saturating_mul(2));
+        let next = wanted.saturating_mul(2);
+
+        if next == wanted {
+            return page;
+        }
+
+        limit.set(next);
+    }
+}
+
+/// Whether `curr` visually clusters directly under `prev`.
+///
+/// Messages cluster when they fall on the same local calendar day, share the
+/// same direction and sender, and `curr`'s display timestamp is non-decreasing
+/// and at most 300 seconds after `prev`.
+pub(crate) fn clusters_with(
+    prev: &Message,
+    curr: &Message,
+    prev_day: NaiveDate,
+    curr_day: NaiveDate,
+) -> bool {
+    if prev_day != curr_day || prev.direction != curr.direction || prev.sender != curr.sender {
+        return false;
+    }
+
+    let prev_ts = format::display_ts(prev);
+    let curr_ts = format::display_ts(curr);
+
+    curr_ts >= prev_ts && curr_ts.saturating_sub(prev_ts) <= 300
+}
+
+/// Theme colour signature governing pre-computed bubble styles.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ThemeSig {
+    dark: bool,
+    secondary: Hsla,
+    background: Hsla,
+    foreground: Hsla,
+    palette: [Hsla; 6],
+}
+
+impl ThemeSig {
+    fn from_theme(theme: &KitTheme) -> Self {
+        Self {
+            dark: theme.is_dark(),
+            secondary: theme.secondary,
+            background: theme.background,
+            foreground: theme.foreground,
+            palette: views::semantic_palette(theme),
+        }
     }
 }
 
@@ -141,11 +227,13 @@ struct CachedBubble {
     message: Message,
     /// Pre-formatted local `HH:MM` timestamp.
     clock: SharedString,
-    /// Pre-formatted hover tooltip text.
-    hover: SharedString,
-    /// Cached OKLab sender label and bubble tint colors for named incoming
-    /// channel messages.
-    sender_colors: Option<NameColors>,
+    /// Theme-harmonized sender label, bubble tint, and hairline border for
+    /// named incoming channel messages.
+    sender_colors: Option<BubbleColors>,
+    /// Whether this bubble begins a visual message cluster.
+    cluster_start: bool,
+    /// Whether this bubble ends its visual message cluster.
+    cluster_end: bool,
 }
 
 /// One virtualized item in the chat message list.
@@ -175,18 +263,50 @@ impl ChatRow {
     }
 }
 
-/// Cache key for [`Chat::rows`]: `(node, revision, limit, local_day, dark, secondary)`.
-type RowsCacheKey = (Option<String>, u64, u32, NaiveDate, bool, Hsla);
+/// Cache key for [`Chat::rows`] scoped to split message/channel revisions.
+#[derive(Clone, Debug, PartialEq)]
+struct RowsCacheKey {
+    node: Option<String>,
+    message_inserts_rev: u64,
+    message_statuses_rev: u64,
+    channels_rev: u64,
+    limit: u32,
+    local_day: NaiveDate,
+    theme: ThemeSig,
+}
+
+/// Computes bubble colours for a channel sender from the theme's 6-hue semantic
+/// palette, falling back to OKLab hue derivation if the palette has collapsed
+/// to a single colour.
+fn sender_colors_for(name: &str, theme: &ThemeSig) -> BubbleColors {
+    if theme.palette.iter().all(|&c| c == theme.palette[0]) {
+        let fallback = format::name_colors(name, theme.dark, theme.secondary);
+
+        return BubbleColors {
+            name: fallback.name,
+            tint: fallback.tint,
+            border: theme.secondary,
+        };
+    }
+
+    format::sender_bubble_colors(
+        name,
+        &theme.palette,
+        theme.background,
+        theme.secondary,
+        theme.foreground,
+    )
+}
 
 /// Builds the flat virtualized row list for `messages`, pre-computing local
-/// timestamps, day separators, hover titles, and per-sender OKLab colors once.
+/// timestamps, day separators, clustering flags, and theme-harmonized per-sender
+/// bubble colours once.
 fn build_rows(
-    messages: Vec<Message>,
+    messages: &[Message],
     has_older: bool,
     is_channel: bool,
     now: i64,
-    dark: bool,
-    secondary: Hsla,
+    theme: &ThemeSig,
 ) -> Vec<ChatRow> {
     let mut rows = Vec::with_capacity(messages.len() + 8);
 
@@ -194,12 +314,19 @@ fn build_rows(
         rows.push(ChatRow::LoadOlder);
     }
 
-    let mut previous_day: Option<NaiveDate> = None;
-    let mut name_palette: HashMap<String, NameColors> = HashMap::new();
+    let days: Vec<(i64, NaiveDate)> = messages
+        .iter()
+        .map(|m| {
+            let ts = format::display_ts(m);
 
-    for message in messages {
-        let ts = format::display_ts(&message);
-        let day = format::local_date(ts);
+            (ts, format::local_date(ts))
+        })
+        .collect();
+    let mut previous_day: Option<NaiveDate> = None;
+    let mut name_palette: HashMap<String, BubbleColors> = HashMap::new();
+
+    for (i, message) in messages.iter().enumerate() {
+        let (ts, day) = days[i];
 
         if previous_day != Some(day) {
             rows.push(ChatRow::Day {
@@ -209,8 +336,10 @@ fn build_rows(
             previous_day = Some(day);
         }
 
+        let cluster_start = i == 0 || !clusters_with(&messages[i - 1], message, days[i - 1].1, day);
+        let cluster_end = i + 1 == messages.len()
+            || !clusters_with(message, &messages[i + 1], day, days[i + 1].1);
         let clock = SharedString::from(format::clock(ts));
-        let hover = SharedString::from(format::hover_title(&message));
         let outgoing = message.direction == Direction::Out;
         let sender_colors = (is_channel && !outgoing)
             .then_some(message.sender.as_deref())
@@ -218,14 +347,15 @@ fn build_rows(
             .map(|name| {
                 *name_palette
                     .entry(name.to_string())
-                    .or_insert_with(|| format::name_colors(name, dark, secondary))
+                    .or_insert_with(|| sender_colors_for(name, theme))
             });
 
         rows.push(ChatRow::Bubble(CachedBubble {
-            message,
+            message: message.clone(),
             clock,
-            hover,
             sender_colors,
+            cluster_start,
+            cluster_end,
         }));
     }
 
@@ -445,12 +575,27 @@ pub struct Chat {
     flash: Option<i64>,
     /// Virtualized list state for the message rows.
     list_state: ListState,
-    /// Cached header keyed by `(node, revision)`.
-    header_cache: Option<((Option<String>, u64), Header)>,
+    /// Whether the list was scrolled up on the last render or scroll check.
+    last_scrolled_up: bool,
+    /// Whether a deferred scroll-state check is already queued for this frame.
+    scroll_check_pending: bool,
+    /// Cached header keyed by `(node, header_rev)` where `header_rev` is
+    /// `channels` for channels and `contacts` for direct threads.
+    header_cache: Option<((Option<String>, u64), ChatCacheHeader)>,
+    /// Cached fallback notification mode keyed by `(node, threads_rev)` for
+    /// threads not yet present in `Ui::cached_threads`.
+    notify_cache: Option<((Option<String>, u64), NotifyMode)>,
     /// Memoized local calendar day for the last seen `Ui::now`.
     local_day_cache: Option<(i64, NaiveDate)>,
     /// Cache key that populated `rows`.
     rows_cache_key: Option<RowsCacheKey>,
+    /// Loaded messages backing `rows`, in chronological order.
+    messages: Vec<Message>,
+    /// Whether older messages exist before `messages`.
+    has_older: bool,
+    /// `(message_inserts, message_statuses, channels)` revisions that
+    /// populated `messages`.
+    messages_revs: (u64, u64, u64),
     /// Pre-computed virtualized rows for the message list.
     rows: Vec<ChatRow>,
     /// Currently open message context menu, if any.
@@ -467,11 +612,32 @@ pub struct Chat {
     /// because the chat unmounted, switched thread/channel, or row moved.
     #[cfg(test)]
     reveal_center_dropped: Rc<Cell<u64>>,
+    /// Number of SQLite header lookups executed by this chat instance.
+    #[cfg(test)]
+    header_reloads: Cell<u64>,
+    /// Number of full `messages_page` SQLite queries executed by this chat instance.
+    #[cfg(test)]
+    full_page_reloads: Cell<u64>,
+    /// Number of incremental `messages_since` SQLite queries executed by this chat instance.
+    #[cfg(test)]
+    incremental_queries: Cell<u64>,
+    /// Exact row count passed to `list_state.splice` by the last incremental append.
+    #[cfg(test)]
+    last_incremental_splice: Cell<Option<usize>>,
+    /// Counter incremented when a deferred scroll-check callback drops because
+    /// the chat unmounted before delivery.
+    #[cfg(test)]
+    scroll_check_dropped: Rc<Cell<u64>>,
+    /// Counter incremented when a deferred scroll-check callback runs on a
+    /// live chat entity.
+    #[cfg(test)]
+    scroll_check_ran: Rc<Cell<u64>>,
 }
 
 impl Chat {
     /// Creates a fresh chat view for `target`, captures and clears any one-shot
-    /// [`Ui::reveal`] target, and starts the flash timer when one is present.
+    /// [`Ui::reveal`] target, reuses any fresh [`Ui::chat_cache`] entry when
+    /// `reveal` is `None`, and starts the flash timer when one is present.
     pub fn new(
         ui: Entity<Ui>,
         layers: LayerStack,
@@ -491,49 +657,127 @@ impl Chat {
         let limit = Cell::new(MESSAGE_LIMIT);
         let list_state = ListState::new(0, ListAlignment::Bottom, LIST_OVERDRAW);
 
+        #[cfg(test)]
+        let scroll_check_dropped = Rc::new(Cell::new(0));
+        #[cfg(test)]
+        let scroll_check_ran = Rc::new(Cell::new(0));
+
         // Never borrow `list_state` inside its scroll handler: GPUI holds
         // `list_state.0.borrow_mut()` across the callback during wheel events.
-        list_state.set_scroll_handler(cx.listener(|_this, _evt, _window, cx| {
-            cx.notify();
+        list_state.set_scroll_handler(cx.listener(|this, _evt, window, cx| {
+            if this.scroll_check_pending {
+                return;
+            }
+
+            this.scroll_check_pending = true;
+            let weak = cx.entity().downgrade();
+            #[cfg(test)]
+            let dropped = Rc::clone(&this.scroll_check_dropped);
+
+            window.defer(cx, move |_window, cx| {
+                let Some(chat) = weak.upgrade() else {
+                    #[cfg(test)]
+                    dropped.set(dropped.get() + 1);
+                    return;
+                };
+
+                chat.update(cx, |this, cx| {
+                    this.scroll_check_pending = false;
+                    #[cfg(test)]
+                    this.scroll_check_ran.set(this.scroll_check_ran.get() + 1);
+
+                    let now_up = is_scrolled_up(&this.list_state, this.rows.len());
+
+                    if now_up != this.last_scrolled_up || (!now_up && this.unseen_below > 0) {
+                        this.last_scrolled_up = now_up;
+                        cx.notify();
+                    }
+                });
+            });
         }));
 
-        let (initial_messages, has_older, node, revision, now) = {
+        let target_key = target.key();
+        #[cfg(test)]
+        let mut initial_page_reloads = 0u64;
+        let (initial_messages, has_older, header_cache, node, revs, now) = {
             let ui_ref = ui.read(cx);
             let node = ui_ref.node.clone();
-            let revision = ui_ref.revision;
+            let revs = ui_ref.store_revisions();
             let now = ui_ref.now;
-            let messages = node.as_deref().map_or_else(Vec::new, |node| {
-                load_messages(&ui_ref.store, node, &target.thread, reveal, &limit)
+            let h_rev = header_rev(&revs, &target.thread);
+            let cached = if reveal.is_none() && node.is_some() {
+                ui_ref.cached_chat(&target_key)
+            } else {
+                None
+            };
+            let header_cache = cached.as_ref().and_then(|entry| {
+                entry
+                    .header
+                    .as_ref()
+                    .filter(|(_, rev)| *rev == h_rev)
+                    .map(|(hdr, rev)| ((node.clone(), *rev), hdr.clone()))
             });
-            let has_older = match (node.as_deref(), messages.first()) {
-                (Some(node), Some(oldest)) => ui_ref
-                    .store
-                    .has_older_messages(node, &target.thread, oldest.id)
-                    .unwrap_or_else(|e| {
-                        tracing::warn!("check older messages: {e}");
-                        false
-                    }),
-                _ => false,
+            let (messages, has_older) = match cached.as_ref().filter(|entry| {
+                entry.message_inserts_rev == revs.message_inserts
+                    && entry.message_statuses_rev == revs.message_statuses
+                    && entry.channels_rev == revs.channels
+                    && entry.limit == limit.get()
+            }) {
+                Some(entry) => ((*entry.messages).clone(), entry.has_older),
+                None => match node.as_deref() {
+                    Some(node_id) => {
+                        #[cfg(test)]
+                        {
+                            initial_page_reloads += 1;
+                        }
+
+                        let page =
+                            load_page(&ui_ref.store, node_id, &target.thread, reveal, &limit);
+
+                        (page.messages, page.has_older)
+                    }
+                    None => (Vec::new(), false),
+                },
             };
 
-            (messages, has_older, node, revision, now)
+            (messages, has_older, header_cache, node, revs, now)
         };
+
+        if node.is_some() && node == target.node {
+            let header_entry = header_cache
+                .as_ref()
+                .map(|((_, rev), hdr)| (hdr.clone(), *rev));
+
+            ui.read(cx).put_chat(
+                target_key,
+                ChatCacheEntry {
+                    messages: Arc::new(initial_messages.clone()),
+                    has_older,
+                    message_inserts_rev: revs.message_inserts,
+                    message_statuses_rev: revs.message_statuses,
+                    channels_rev: revs.channels,
+                    limit: limit.get(),
+                    header: header_entry,
+                },
+            );
+        }
+
         let seen = newest_incoming(&initial_messages);
         let last_newest = initial_messages.last().map(|m| m.id);
         let local_day = format::local_date(now);
-        let theme = cx.theme();
-        let dark = theme.is_dark();
-        let secondary = theme.secondary;
+        let theme_sig = ThemeSig::from_theme(cx.theme());
         let is_channel = matches!(target.thread, ThreadId::Channel(_));
-        let rows = build_rows(
-            initial_messages,
-            has_older,
-            is_channel,
-            now,
-            dark,
-            secondary,
-        );
-        let rows_cache_key = Some((node, revision, limit.get(), local_day, dark, secondary));
+        let rows = build_rows(&initial_messages, has_older, is_channel, now, &theme_sig);
+        let rows_cache_key = Some(RowsCacheKey {
+            node,
+            message_inserts_rev: revs.message_inserts,
+            message_statuses_rev: revs.message_statuses,
+            channels_rev: revs.channels,
+            limit: limit.get(),
+            local_day,
+            theme: theme_sig,
+        });
+        let messages_revs = (revs.message_inserts, revs.message_statuses, revs.channels);
 
         list_state.reset(rows.len());
 
@@ -574,9 +818,15 @@ impl Chat {
             unseen_below: 0,
             flash,
             list_state,
-            header_cache: None,
+            last_scrolled_up: false,
+            scroll_check_pending: false,
+            header_cache,
+            notify_cache: None,
             local_day_cache: Some((now, local_day)),
             rows_cache_key,
+            messages: initial_messages,
+            has_older,
+            messages_revs,
             rows,
             menu: None,
             menu_focus: None,
@@ -585,7 +835,51 @@ impl Chat {
             _flash_task: flash_task,
             #[cfg(test)]
             reveal_center_dropped: Rc::new(Cell::new(0)),
+            #[cfg(test)]
+            header_reloads: Cell::new(0),
+            #[cfg(test)]
+            full_page_reloads: Cell::new(initial_page_reloads),
+            #[cfg(test)]
+            incremental_queries: Cell::new(0),
+            #[cfg(test)]
+            last_incremental_splice: Cell::new(None),
+            #[cfg(test)]
+            scroll_check_dropped,
+            #[cfg(test)]
+            scroll_check_ran,
         }
+    }
+
+    /// Writes the current messages, revisions, and cached header into
+    /// [`Ui::chat_cache`] so thread switch-back reuses fresh state with zero
+    /// SQLite queries.
+    fn write_chat_cache(&self, cx: &App) {
+        let ui = self.ui.read(cx);
+
+        if ui.node.is_none() || ui.node != self.target.node {
+            return;
+        }
+
+        let (message_inserts_rev, message_statuses_rev, channels_rev) = self.messages_revs;
+        let header = self
+            .header_cache
+            .as_ref()
+            .and_then(|((cached_node, rev), hdr)| {
+                (cached_node == &ui.node).then(|| (hdr.clone(), *rev))
+            });
+
+        ui.put_chat(
+            self.target.key(),
+            ChatCacheEntry {
+                messages: Arc::new(self.messages.clone()),
+                has_older: self.has_older,
+                message_inserts_rev,
+                message_statuses_rev,
+                channels_rev,
+                limit: self.limit.get(),
+                header,
+            },
+        );
     }
 
     /// Flushes the composer's live textarea text into [`Ui`]'s per-thread draft
@@ -657,11 +951,19 @@ impl Chat {
         day
     }
 
-    /// Returns the cached thread header for `(node, revision)`, refreshing from
-    /// SQLite only on cache miss.
-    fn cached_header(&mut self, cx: &App) -> Header {
-        let ui = self.ui.read(cx);
-        let key = (ui.node.clone(), ui.revision);
+    /// Returns the cached thread header for `(node, header_rev)` (`channels`
+    /// rev for channels, `contacts` rev for direct threads), refreshing from
+    /// SQLite only on domain cache miss.
+    fn cached_header(&mut self, cx: &App) -> ChatCacheHeader {
+        let (node, h_rev) = {
+            let ui = self.ui.read(cx);
+
+            (
+                ui.node.clone(),
+                header_rev(&ui.store_revisions(), &self.target.thread),
+            )
+        };
+        let key = (node.clone(), h_rev);
 
         if let Some((cached_key, header)) = &self.header_cache
             && *cached_key == key
@@ -669,140 +971,106 @@ impl Chat {
             return header.clone();
         }
 
-        let header = ui.node.as_deref().map_or_else(
-            || Header {
+        let header = match node.as_deref() {
+            Some(node_id) => {
+                #[cfg(test)]
+                self.header_reloads.set(self.header_reloads.get() + 1);
+
+                let ui = self.ui.read(cx);
+
+                header_for(&ui.store, node_id, &self.target.thread)
+            }
+            None => ChatCacheHeader {
                 title: String::new(),
                 detail: None,
+                channel_slot: None,
+                channel_kind: None,
             },
-            |node| header_for(&ui.store, node, &self.target.thread),
-        );
+        };
 
         self.header_cache = Some((key, header.clone()));
+        self.write_chat_cache(cx);
 
         header
     }
 
-    /// Refreshes [`Self::rows`] and updates [`Self::list_state`] when
-    /// `(node, revision, limit, local_day, dark, secondary)` changed. Frames
-    /// that hit the cache perform zero SQLite queries, zero OKLab calculations,
-    /// and zero `chrono::Local` conversions.
-    fn sync_rows(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (node, revision, now) = {
-            let ui = self.ui.read(cx);
+    /// Returns the current [`NotifyMode`] of this thread, reading from
+    /// [`Ui::cached_threads`] without extra SQLite queries whenever present and
+    /// falling back to a `threads`-revision-cached store lookup for empty DMs.
+    fn current_notify_mode(&mut self, cx: &App) -> NotifyMode {
+        let ui = self.ui.read(cx);
 
-            (ui.node.clone(), ui.revision, ui.now)
-        };
-        let local_day = self.local_day(now);
-        let theme = cx.theme();
-        let dark = theme.is_dark();
-        let secondary = theme.secondary;
-        let cache_key: RowsCacheKey = (
-            node.clone(),
-            revision,
-            self.limit.get(),
-            local_day,
-            dark,
-            secondary,
-        );
+        if let Some(summary) = ui
+            .cached_threads()
+            .iter()
+            .find(|t| t.thread == self.target.thread)
+        {
+            return summary.notify;
+        }
 
-        if self.rows_cache_key.as_ref() == Some(&cache_key) {
+        let key = (ui.node.clone(), ui.store_revisions().threads);
+
+        if let Some((cached_key, mode)) = &self.notify_cache
+            && *cached_key == key
+        {
+            return *mode;
+        }
+
+        let mode = ui.node.as_deref().map_or(NotifyMode::Default, |node| {
+            ui.store
+                .notify_mode(node, &self.target.thread)
+                .unwrap_or_else(|e| {
+                    tracing::warn!("read notify mode: {e}");
+                    NotifyMode::Default
+                })
+        });
+
+        self.notify_cache = Some((key, mode));
+
+        mode
+    }
+
+    /// Schedules an open-thread read marker update when `latest_in` advanced
+    /// past `self.seen` while the window is focused.
+    fn maybe_mark_read(&mut self, latest_in: Option<i64>, window: &mut Window) {
+        if latest_in == self.seen {
             return;
         }
 
-        // Capture scroll state and visual anchor BEFORE mutating `self.rows` or
-        // `self.list_state`.
-        let old_len = self.rows.len();
-        let was_scrolled_up = is_scrolled_up(&self.list_state, old_len);
-        let old_top = self.list_state.logical_scroll_top();
-        let old_anchor = self
-            .rows
-            .get(old_top.item_ix)
-            .map(|row| (row.key(), old_top.offset_in_item));
-        let old_first_msg_id = first_message_id(&self.rows);
+        let previous = self.seen;
 
-        let (messages, has_older) = {
-            let ui = self.ui.read(cx);
-            let messages = node.as_deref().map_or_else(Vec::new, |node| {
-                load_messages(
-                    &ui.store,
-                    node,
-                    &self.target.thread,
-                    self.reveal,
-                    &self.limit,
-                )
-            });
-            let has_older = match (node.as_deref(), messages.first()) {
-                (Some(node), Some(oldest)) => ui
-                    .store
-                    .has_older_messages(node, &self.target.thread, oldest.id)
-                    .unwrap_or_else(|e| {
-                        tracing::warn!("check older messages: {e}");
-                        false
-                    }),
-                _ => false,
-            };
+        self.seen = latest_in;
 
-            (messages, has_older)
-        };
+        if should_mark_read(previous, latest_in, window_focused()) {
+            let ui = self.ui.clone();
+            let expected_target = self.target.clone();
 
-        let latest_in = newest_incoming(&messages);
+            window.on_next_frame(move |_, cx| {
+                if !window_focused() {
+                    return;
+                }
 
-        if latest_in != self.seen {
-            let previous = self.seen;
-
-            self.seen = latest_in;
-
-            if should_mark_read(previous, latest_in, window_focused()) {
-                let ui = self.ui.clone();
-                let expected_target = self.target.clone();
-
-                window.on_next_frame(move |_, cx| {
-                    if !window_focused() {
-                        return;
+                ui.update(cx, |ui, cx| {
+                    if ui.view == View::Thread(expected_target.thread.clone())
+                        && ui.node == expected_target.node
+                        && ChatTarget::of(
+                            &ui.store,
+                            ui.node.clone(),
+                            expected_target.thread.clone(),
+                        ) == expected_target
+                    {
+                        ui.mark_read(&expected_target.thread, cx);
                     }
-
-                    ui.update(cx, |ui, cx| {
-                        if ui.view == View::Thread(expected_target.thread.clone())
-                            && ui.node == expected_target.node
-                            && ChatTarget::of(
-                                &ui.store,
-                                ui.node.clone(),
-                                expected_target.thread.clone(),
-                            ) == expected_target
-                        {
-                            ui.mark_read(&expected_target.thread, cx);
-                        }
-                    });
                 });
-            }
+            });
         }
+    }
 
-        let mut new_in_count: usize = 0;
-        let mut has_new_out = false;
-
-        if !self.opening {
-            match self.last_newest {
-                Some(prev_max) => {
-                    for message in messages.iter().rev().take_while(|m| m.id > prev_max) {
-                        match message.direction {
-                            Direction::Out => has_new_out = true,
-                            Direction::In => new_in_count += 1,
-                        }
-                    }
-                }
-                None => {
-                    for message in &messages {
-                        match message.direction {
-                            Direction::Out => has_new_out = true,
-                            Direction::In => new_in_count += 1,
-                        }
-                    }
-                }
-            }
-        }
-
-        let is_channel = matches!(self.target.thread, ThreadId::Channel(_));
-        let new_rows = build_rows(messages, has_older, is_channel, now, dark, secondary);
+    /// Diffs `new_rows` against `self.rows`, splices and remeasures
+    /// `self.list_state`, installs `new_rows`, and returns whether the row key
+    /// sequence changed structurally.
+    fn apply_rebuilt_rows(&mut self, new_rows: Vec<ChatRow>) -> bool {
+        let old_len = self.rows.len();
         let new_len = new_rows.len();
         let structural_change;
 
@@ -843,37 +1111,354 @@ impl Chat {
         }
 
         self.rows = new_rows;
-        self.rows_cache_key = Some((node, revision, self.limit.get(), local_day, dark, secondary));
 
-        if !self.opening {
-            self.last_newest = newest_message_id(&self.rows);
+        structural_change
+    }
 
-            let scrolled_to_end = if has_new_out {
+    /// Updates `last_newest`, auto-scrolls or increments `unseen_below`, and
+    /// restores the reading anchor when scrolled up after a structural row
+    /// update.
+    fn finish_scroll_after_sync(
+        &mut self,
+        structural_change: bool,
+        was_scrolled_up: bool,
+        old_anchor: Option<(ChatRowKey, Pixels)>,
+        old_first_msg_id: Option<i64>,
+        has_new_out: bool,
+        new_in_count: usize,
+    ) {
+        if self.opening {
+            return;
+        }
+
+        self.last_newest = self.messages.last().map(|m| m.id);
+
+        let scrolled_to_end = if has_new_out {
+            self.list_state.scroll_to_end();
+            self.unseen_below = 0;
+            true
+        } else if new_in_count > 0 {
+            if !was_scrolled_up {
                 self.list_state.scroll_to_end();
                 self.unseen_below = 0;
                 true
-            } else if new_in_count > 0 {
-                if !was_scrolled_up {
-                    self.list_state.scroll_to_end();
-                    self.unseen_below = 0;
-                    true
-                } else {
-                    self.unseen_below += new_in_count;
-                    false
-                }
             } else {
+                self.unseen_below += new_in_count;
                 false
+            }
+        } else {
+            false
+        };
+
+        if structural_change
+            && was_scrolled_up
+            && !scrolled_to_end
+            && let Some(anchor) = old_anchor
+            && let Some(restored) = resolve_anchor(anchor, old_first_msg_id, &self.rows)
+        {
+            self.list_state.scroll_to(restored);
+        }
+    }
+
+    /// Refreshes [`Self::rows`] and updates [`Self::list_state`] using
+    /// split-revision checks:
+    /// - identical cache key: zero queries, zero row work;
+    /// - theme or local-day change only: in-memory rebuild with zero queries;
+    /// - `message_inserts` growth only (with `reveal.is_none()`): incremental
+    ///   `messages_since` append (in-place splice within `limit`, or in-memory
+    ///   bounded-window eviction when exceeding `limit`);
+    /// - status/channel/limit/node change: single-query `messages_page` reload.
+    fn sync_rows(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (node, revs, now) = {
+            let ui = self.ui.read(cx);
+
+            (ui.node.clone(), ui.store_revisions(), ui.now)
+        };
+        let local_day = self.local_day(now);
+        let theme_sig = ThemeSig::from_theme(cx.theme());
+        let limit = self.limit.get();
+        let cache_key = RowsCacheKey {
+            node: node.clone(),
+            message_inserts_rev: revs.message_inserts,
+            message_statuses_rev: revs.message_statuses,
+            channels_rev: revs.channels,
+            limit,
+            local_day,
+            theme: theme_sig,
+        };
+
+        if self.rows_cache_key.as_ref() == Some(&cache_key) {
+            return;
+        }
+
+        let is_channel = matches!(self.target.thread, ThreadId::Channel(_));
+
+        // Pure display refresh (midnight rollover or theme switch): rebuild
+        // rows from `self.messages` in memory with zero SQLite queries.
+        if let Some(prev) = &self.rows_cache_key
+            && prev.node == cache_key.node
+            && prev.message_inserts_rev == cache_key.message_inserts_rev
+            && prev.message_statuses_rev == cache_key.message_statuses_rev
+            && prev.channels_rev == cache_key.channels_rev
+            && prev.limit == cache_key.limit
+        {
+            let new_rows = build_rows(&self.messages, self.has_older, is_channel, now, &theme_sig);
+
+            self.apply_rebuilt_rows(new_rows);
+            self.rows_cache_key = Some(cache_key);
+
+            return;
+        }
+
+        let can_incremental = self.reveal.is_none()
+            && self.last_newest.is_some()
+            && self.messages.last().map(|m| m.id) == self.last_newest
+            && node.is_some()
+            && self.rows_cache_key.as_ref().is_some_and(|prev| {
+                prev.node == cache_key.node
+                    && prev.message_statuses_rev == cache_key.message_statuses_rev
+                    && prev.channels_rev == cache_key.channels_rev
+                    && prev.limit == cache_key.limit
+                    && prev.local_day == cache_key.local_day
+                    && prev.theme == cache_key.theme
+                    && cache_key.message_inserts_rev > prev.message_inserts_rev
+            });
+
+        if can_incremental {
+            let node_id = node.as_deref().expect("checked above");
+            let last_id = self.last_newest.expect("checked above");
+            #[cfg(test)]
+            self.incremental_queries
+                .set(self.incremental_queries.get() + 1);
+            let new_msgs = self
+                .ui
+                .read(cx)
+                .store
+                .messages_since(node_id, &self.target.thread, last_id)
+                .unwrap_or_else(|e| {
+                    tracing::warn!("read messages since {last_id}: {e}");
+                    Vec::new()
+                });
+
+            if new_msgs.is_empty() {
+                #[cfg(test)]
+                self.last_incremental_splice.set(None);
+                self.messages_revs = (revs.message_inserts, revs.message_statuses, revs.channels);
+                self.rows_cache_key = Some(cache_key);
+                self.write_chat_cache(cx);
+
+                return;
+            }
+
+            let old_len = self.rows.len();
+            let was_scrolled_up = is_scrolled_up(&self.list_state, old_len);
+            let old_top = self.list_state.logical_scroll_top();
+            let old_anchor = self
+                .rows
+                .get(old_top.item_ix)
+                .map(|row| (row.key(), old_top.offset_in_item));
+            let old_first_msg_id = first_message_id(&self.rows);
+
+            let latest_in = newest_incoming(&new_msgs).or(self.seen);
+            self.maybe_mark_read(latest_in, window);
+
+            let mut new_in_count: usize = 0;
+            let mut has_new_out = false;
+
+            if !self.opening {
+                for message in &new_msgs {
+                    match message.direction {
+                        Direction::Out => has_new_out = true,
+                        Direction::In => new_in_count += 1,
+                    }
+                }
+            }
+
+            let limit_usize = usize::try_from(limit).unwrap_or(usize::MAX);
+            let structural_change = if self.messages.len() + new_msgs.len() <= limit_usize {
+                let old_last_ix = self.rows.len() - 1;
+                let prev_msg = self
+                    .messages
+                    .last()
+                    .expect("non-empty when last_newest is Some")
+                    .clone();
+                let prev_day = format::local_date(format::display_ts(&prev_msg));
+                let new_days: Vec<(i64, NaiveDate)> = new_msgs
+                    .iter()
+                    .map(|m| {
+                        let ts = format::display_ts(m);
+
+                        (ts, format::local_date(ts))
+                    })
+                    .collect();
+
+                if clusters_with(&prev_msg, &new_msgs[0], prev_day, new_days[0].1)
+                    && let Some(ChatRow::Bubble(old_last)) = self.rows.get_mut(old_last_ix)
+                {
+                    old_last.cluster_end = false;
+                    self.list_state
+                        .remeasure_items(old_last_ix..old_last_ix + 1);
+                }
+
+                let mut added_rows = Vec::with_capacity(new_msgs.len() + 2);
+                let mut name_palette: HashMap<String, BubbleColors> = HashMap::new();
+
+                for (i, message) in new_msgs.iter().enumerate() {
+                    let (ts, day) = new_days[i];
+                    let (adj_prev, adj_prev_day) = if i == 0 {
+                        (&prev_msg, prev_day)
+                    } else {
+                        (&new_msgs[i - 1], new_days[i - 1].1)
+                    };
+
+                    if day != adj_prev_day {
+                        added_rows.push(ChatRow::Day {
+                            first_msg_id: message.id,
+                            label: SharedString::from(format::day_label(now, ts)),
+                        });
+                    }
+
+                    let cluster_start = !clusters_with(adj_prev, message, adj_prev_day, day);
+                    let cluster_end = i + 1 == new_msgs.len()
+                        || !clusters_with(message, &new_msgs[i + 1], day, new_days[i + 1].1);
+                    let clock = SharedString::from(format::clock(ts));
+                    let outgoing = message.direction == Direction::Out;
+                    let sender_colors = (is_channel && !outgoing)
+                        .then_some(message.sender.as_deref())
+                        .flatten()
+                        .map(|name| {
+                            *name_palette
+                                .entry(name.to_string())
+                                .or_insert_with(|| sender_colors_for(name, &theme_sig))
+                        });
+
+                    added_rows.push(ChatRow::Bubble(CachedBubble {
+                        message: message.clone(),
+                        clock,
+                        sender_colors,
+                        cluster_start,
+                        cluster_end,
+                    }));
+                }
+
+                let added_count = added_rows.len();
+
+                self.messages.extend(new_msgs);
+                self.rows.extend(added_rows);
+                self.list_state.splice(old_len..old_len, added_count);
+                #[cfg(test)]
+                self.last_incremental_splice.set(Some(added_count));
+
+                added_count > 0
+            } else {
+                self.messages.extend(new_msgs);
+
+                let excess = self.messages.len() - limit_usize;
+
+                self.messages.drain(..excess);
+                self.has_older = true;
+
+                let new_rows = build_rows(&self.messages, true, is_channel, now, &theme_sig);
+
+                #[cfg(test)]
+                self.last_incremental_splice.set(None);
+
+                self.apply_rebuilt_rows(new_rows)
             };
 
-            if structural_change
-                && was_scrolled_up
-                && !scrolled_to_end
-                && let Some(anchor) = old_anchor
-                && let Some(restored) = resolve_anchor(anchor, old_first_msg_id, &self.rows)
-            {
-                self.list_state.scroll_to(restored);
+            self.messages_revs = (revs.message_inserts, revs.message_statuses, revs.channels);
+            self.rows_cache_key = Some(cache_key);
+            self.write_chat_cache(cx);
+            self.finish_scroll_after_sync(
+                structural_change,
+                was_scrolled_up,
+                old_anchor,
+                old_first_msg_id,
+                has_new_out,
+                new_in_count,
+            );
+
+            return;
+        }
+
+        // Capture scroll state and visual anchor BEFORE mutating `self.rows` or
+        // `self.list_state`.
+        let old_len = self.rows.len();
+        let was_scrolled_up = is_scrolled_up(&self.list_state, old_len);
+        let old_top = self.list_state.logical_scroll_top();
+        let old_anchor = self
+            .rows
+            .get(old_top.item_ix)
+            .map(|row| (row.key(), old_top.offset_in_item));
+        let old_first_msg_id = first_message_id(&self.rows);
+
+        let page = match node.as_deref() {
+            Some(node_id) => {
+                #[cfg(test)]
+                self.full_page_reloads.set(self.full_page_reloads.get() + 1);
+
+                let ui = self.ui.read(cx);
+
+                load_page(
+                    &ui.store,
+                    node_id,
+                    &self.target.thread,
+                    self.reveal,
+                    &self.limit,
+                )
+            }
+            None => MessagePage {
+                messages: Vec::new(),
+                has_older: false,
+            },
+        };
+
+        self.maybe_mark_read(newest_incoming(&page.messages), window);
+
+        let mut new_in_count: usize = 0;
+        let mut has_new_out = false;
+
+        if !self.opening {
+            match self.last_newest {
+                Some(prev_max) => {
+                    for message in page.messages.iter().rev().take_while(|m| m.id > prev_max) {
+                        match message.direction {
+                            Direction::Out => has_new_out = true,
+                            Direction::In => new_in_count += 1,
+                        }
+                    }
+                }
+                None => {
+                    for message in &page.messages {
+                        match message.direction {
+                            Direction::Out => has_new_out = true,
+                            Direction::In => new_in_count += 1,
+                        }
+                    }
+                }
             }
         }
+
+        self.messages = page.messages;
+        self.has_older = page.has_older;
+
+        let new_rows = build_rows(&self.messages, self.has_older, is_channel, now, &theme_sig);
+        let structural_change = self.apply_rebuilt_rows(new_rows);
+
+        self.messages_revs = (revs.message_inserts, revs.message_statuses, revs.channels);
+        self.rows_cache_key = Some(RowsCacheKey {
+            limit: self.limit.get(),
+            ..cache_key
+        });
+        self.write_chat_cache(cx);
+        self.finish_scroll_after_sync(
+            structural_change,
+            was_scrolled_up,
+            old_anchor,
+            old_first_msg_id,
+            has_new_out,
+            new_in_count,
+        );
     }
 
     /// Renders a single virtualized row at `ix` inside `gpui_kit::list`.
@@ -890,6 +1475,7 @@ impl Chat {
         let theme = cx.theme();
         let muted = theme.muted_foreground;
         let secondary = theme.secondary;
+        let border = theme.border;
 
         match row {
             ChatRow::LoadOlder => {
@@ -916,28 +1502,43 @@ impl Chat {
             ChatRow::Day { label, .. } => div()
                 .w_full()
                 .px(views::GUTTER)
-                .pt(px(10.))
-                .pb(px(4.))
+                .pt(px(12.))
+                .pb(px(6.))
                 .flex()
-                .justify_center()
+                .items_center()
+                .gap(px(10.))
+                .child(div().flex_1().h(px(1.)).bg(border))
                 .child(
                     div()
+                        .flex_none()
                         .px(px(10.))
-                        .py(px(1.))
-                        .rounded(px(10.))
-                        .text_size(views::TEXT_CAPTION)
-                        .text_color(muted)
+                        .py(px(2.))
+                        .rounded_full()
                         .bg(secondary)
+                        .border_1()
+                        .border_color(border)
+                        .text_size(views::TEXT_CAPTION)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(muted)
                         .child(views::text(label.clone())),
                 )
+                .child(div().flex_1().h(px(1.)).bg(border))
                 .into_any_element(),
             ChatRow::Bubble(cached) => {
                 let is_channel = matches!(self.target.thread, ThreadId::Channel(_));
+                let top_pad = if cached.cluster_start {
+                    px(10.)
+                } else {
+                    px(2.)
+                };
+                let bottom_pad = if cached.cluster_end { px(2.) } else { px(0.) };
 
                 div()
                     .w_full()
+                    .group("msg-row")
                     .px(views::GUTTER)
-                    .py(px(4.))
+                    .pt(top_pad)
+                    .pb(bottom_pad)
                     .flex()
                     .flex_col()
                     .child(Bubble {
@@ -961,7 +1562,7 @@ impl Chat {
         let copy_text = menu.text;
 
         items.push(
-            menu_button("msg-copy", "Copy message")
+            menu_button("msg-copy", AssetIconName::Copy, "Copy message")
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.ui.update(cx, |ui, cx| ui.copy(&copy_text, cx));
                     this.close_menu(window, cx);
@@ -973,7 +1574,7 @@ impl Chat {
             let label = format!("Mention @{sender}");
 
             items.push(
-                menu_button("msg-mention", label)
+                menu_button("msg-mention", AssetIconName::AtSign, label)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.close_menu(window, cx);
                         this.composer.update(cx, |composer, cx| {
@@ -988,7 +1589,7 @@ impl Chat {
             let message_id = menu.message_id;
 
             items.push(
-                menu_button("msg-retry", "Retry")
+                menu_button("msg-retry", AssetIconName::RotateCcw, "Retry")
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if let Some(node) = &this.target.node {
                             this.ui.read(cx).send_guarded(
@@ -1075,6 +1676,77 @@ impl Chat {
     pub(crate) fn reveal_center_dropped(&self) -> Rc<Cell<u64>> {
         Rc::clone(&self.reveal_center_dropped)
     }
+
+    /// Number of SQLite header lookups performed by this chat instance.
+    #[cfg(test)]
+    pub(crate) fn header_reloads(&self) -> u64 {
+        self.header_reloads.get()
+    }
+
+    /// Number of full `messages_page` SQLite queries performed by this chat instance.
+    #[cfg(test)]
+    pub(crate) fn full_page_reloads(&self) -> u64 {
+        self.full_page_reloads.get()
+    }
+
+    /// Number of incremental `messages_since` SQLite queries performed by this chat instance.
+    #[cfg(test)]
+    pub(crate) fn incremental_queries(&self) -> u64 {
+        self.incremental_queries.get()
+    }
+
+    /// Exact row count passed to `list_state.splice` by the most recent
+    /// incremental append within `limit`.
+    #[cfg(test)]
+    pub(crate) fn last_incremental_splice(&self) -> Option<usize> {
+        self.last_incremental_splice.get()
+    }
+
+    /// Number of virtualized rows currently in [`Self::rows`].
+    #[cfg(test)]
+    pub(crate) fn row_count(&self) -> usize {
+        self.rows.len()
+    }
+
+    /// Whether older messages exist before the currently loaded window.
+    #[cfg(test)]
+    pub(crate) fn has_older(&self) -> bool {
+        self.has_older
+    }
+
+    /// Whether `self.rows` matches a fresh full `build_rows` over `self.messages`.
+    #[cfg(test)]
+    pub(crate) fn rows_match_full_rebuild(&self, cx: &App) -> bool {
+        let is_channel = matches!(self.target.thread, ThreadId::Channel(_));
+        let now = self.ui.read(cx).now;
+        let theme_sig = ThemeSig::from_theme(cx.theme());
+        let rebuilt = build_rows(&self.messages, self.has_older, is_channel, now, &theme_sig);
+
+        self.rows == rebuilt
+    }
+
+    /// Returns `(cluster_start, cluster_end)` for loaded message `id`, if present.
+    #[cfg(test)]
+    pub(crate) fn cluster_flags(&self, id: i64) -> Option<(bool, bool)> {
+        self.rows.iter().find_map(|row| match row {
+            ChatRow::Bubble(b) if b.message.id == id => Some((b.cluster_start, b.cluster_end)),
+            _ => None,
+        })
+    }
+
+    /// Returns the shared counter incremented when a deferred scroll-check
+    /// callback drops after unmount.
+    #[cfg(test)]
+    pub(crate) fn scroll_check_dropped(&self) -> Rc<Cell<u64>> {
+        Rc::clone(&self.scroll_check_dropped)
+    }
+
+    /// Returns the shared counter incremented when a deferred scroll-check
+    /// callback executes on a live chat entity.
+    #[cfg(test)]
+    pub(crate) fn scroll_check_ran(&self) -> Rc<Cell<u64>> {
+        Rc::clone(&self.scroll_check_ran)
+    }
 }
 
 impl Drop for Chat {
@@ -1091,9 +1763,10 @@ impl Render for Chat {
             self.layers.push(PRIORITY_MSG_MENU, handle.clone());
         }
 
-        let header = self.cached_header(cx);
-
         self.sync_rows(window, cx);
+
+        let header = self.cached_header(cx);
+        let notify_mode = self.current_notify_mode(cx);
 
         if self.opening {
             self.opening = false;
@@ -1171,6 +1844,8 @@ impl Render for Chat {
 
         let scrolled_up = is_scrolled_up(&self.list_state, self.rows.len());
 
+        self.last_scrolled_up = scrolled_up;
+
         if !scrolled_up {
             self.unseen_below = 0;
         }
@@ -1179,13 +1854,69 @@ impl Render for Chat {
         let show_jump = scrolled_up || unseen_below > 0;
         let empty = self.rows.is_empty();
         let theme = cx.theme();
+        let bg = theme.background;
+        let fg = theme.foreground;
         let border = theme.border;
         let muted = theme.muted_foreground;
-        let Header { title, detail } = header;
+        let primary = theme.primary;
+        let ChatCacheHeader {
+            title,
+            detail,
+            channel_slot: _,
+            channel_kind,
+        } = header;
+        let is_channel = matches!(self.target.thread, ThreadId::Channel(_));
+        let header_badge: AnyElement = if is_channel {
+            let (icon_name, accent) = match channel_kind {
+                Some("Public") => (AssetIconName::Radio, primary),
+                Some("Hashtag") => (AssetIconName::Hash, views::categorical_color(&title, theme)),
+                _ => (AssetIconName::Lock, theme.magenta),
+            };
+            let pill = format::pill_colors(accent, bg);
+
+            div()
+                .flex_none()
+                .w(px(26.))
+                .h(px(26.))
+                .rounded(px(7.))
+                .bg(pill.bg)
+                .border_1()
+                .border_color(pill.border)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    views::extra_icon(icon_name)
+                        .with_size(px(14.))
+                        .text_color(pill.fg),
+                )
+                .into_any_element()
+        } else {
+            views::monogram_avatar(&title, 26., bg, cx).into_any_element()
+        };
+        let is_muted = notify_mode == NotifyMode::Mute;
+        let mute_tip = if is_muted {
+            "Unmute conversation"
+        } else {
+            "Mute conversation"
+        };
+        let mute_icon = if is_muted {
+            AssetIconName::BellOff
+        } else {
+            AssetIconName::Bell
+        };
+        let next_notify = if is_muted {
+            NotifyMode::Default
+        } else {
+            NotifyMode::Mute
+        };
+        let ui_mute = self.ui.clone();
+        let mute_thread = self.target.thread.clone();
         let ui_unread = self.ui.clone();
         let unread_thread = self.target.thread.clone();
         let chat_rows = cx.entity().clone();
         let menu = self.render_menu(cx);
+        let empty_circle = format::pill_colors(primary, bg);
 
         div()
             .id("chat")
@@ -1204,9 +1935,10 @@ impl Render for Chat {
                     .px(views::GUTTER)
                     .flex()
                     .items_center()
-                    .gap(px(12.))
+                    .gap(px(10.))
                     .border_b_1()
                     .border_color(border)
+                    .child(header_badge)
                     .child(
                         div()
                             .flex_1()
@@ -1232,16 +1964,39 @@ impl Render for Chat {
                                 )
                             }),
                     )
-                    .child(views::labelled(
-                        Button::new("mark-unread")
-                            .secondary()
-                            .small()
-                            .label("Mark as unread")
-                            .on_click(move |_, _, cx| {
-                                ui_unread.update(cx, |ui, cx| ui.mark_unread(&unread_thread, cx));
-                            }),
-                        "Mark as unread",
-                    )),
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .child(
+                                Button::new("chat-toggle-mute")
+                                    .ghost()
+                                    .small()
+                                    .icon(views::extra_icon(mute_icon))
+                                    .when(is_muted, |b| b.text_color(muted))
+                                    .accessibility_label(mute_tip)
+                                    .tooltip(mute_tip)
+                                    .on_click(move |_, _, cx| {
+                                        ui_mute.update(cx, |ui, cx| {
+                                            ui.set_notify(&mute_thread, next_notify, cx);
+                                        });
+                                    }),
+                            )
+                            .child(views::labelled(
+                                Button::new("mark-unread")
+                                    .ghost()
+                                    .small()
+                                    .label("Mark as unread")
+                                    .on_click(move |_, _, cx| {
+                                        ui_unread.update(cx, |ui, cx| {
+                                            ui.mark_unread(&unread_thread, cx);
+                                        });
+                                    }),
+                                "Mark as unread",
+                            )),
+                    ),
             )
             .child(
                 div()
@@ -1257,8 +2012,40 @@ impl Render for Chat {
                                 .test_support()
                                 .m_auto()
                                 .p(px(24.))
-                                .text_color(muted)
-                                .child(views::text("No messages yet")),
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .gap(px(10.))
+                                .child(
+                                    div()
+                                        .w(px(48.))
+                                        .h(px(48.))
+                                        .rounded_full()
+                                        .bg(empty_circle.bg)
+                                        .border_1()
+                                        .border_color(empty_circle.border)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(
+                                            views::extra_icon(AssetIconName::MessageSquare)
+                                                .with_size(px(22.))
+                                                .text_color(empty_circle.fg),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(views::TEXT_TITLE)
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(fg)
+                                        .child(views::text("No messages yet")),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(views::TEXT_CAPTION)
+                                        .text_color(muted)
+                                        .child(views::text("Type below to send a message")),
+                                ),
                         )
                     })
                     .when(!empty, |d| {
@@ -1303,14 +2090,20 @@ impl Render for Chat {
     }
 }
 
-/// A left-aligned menu item button whose visible text is recorded for UI tests.
-fn menu_button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Button {
+/// A left-aligned menu item button with a leading icon whose visible text is
+/// recorded for UI tests.
+fn menu_button(
+    id: impl Into<ElementId>,
+    icon: AssetIconName,
+    label: impl Into<SharedString>,
+) -> Button {
     let label: SharedString = label.into();
 
     Button::new(id)
         .ghost()
         .small()
         .w_full()
+        .icon(views::extra_icon(icon))
         .accessibility_label(label.clone())
         .child(
             div()
@@ -1326,11 +2119,11 @@ fn menu_button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Butt
 /// One message bubble, rendered inside a virtualized row of the message list.
 #[derive(IntoElement)]
 struct Bubble {
-    /// Shared application state for retrying failed sends.
+    /// Shared application state for copying and retrying failed sends.
     ui: Entity<Ui>,
-    /// Parent chat entity for opening the bubble right-click menu.
+    /// Parent chat entity for opening the bubble right-click menu and mentions.
     chat: Entity<Chat>,
-    /// Pre-computed message data, timestamps, hover text, and sender colors.
+    /// Pre-computed message data, clock, cluster flags, and sender colors.
     cached: CachedBubble,
     /// Whether this bubble belongs to a channel thread.
     is_channel: bool,
@@ -1353,9 +2146,11 @@ impl RenderOnce for Bubble {
         let CachedBubble {
             message,
             clock,
-            hover,
             sender_colors,
+            cluster_start,
+            cluster_end,
         } = cached;
+        let hover: SharedString = format::hover_title(&message).into();
         let outgoing = message.direction == Direction::Out;
         let sender = (is_channel && !outgoing)
             .then(|| message.sender.clone())
@@ -1368,31 +2163,57 @@ impl RenderOnce for Bubble {
         let glyph = format::status_glyph(message.status);
         let status_tip = status_tooltip(message.status);
         let failed = message.status == DeliveryStatus::Failed;
+        let show_meta = cluster_end || failed;
         let id = message.id;
         let row_id = u64::try_from(id).unwrap_or(0);
         let menu_text = message.text.clone();
+        let copy_text = message.text.clone();
         let can_retry = outgoing && failed;
         let theme = cx.theme();
+        let bg = theme.background;
         let secondary = theme.secondary;
+        let popover = theme.popover;
+        let border = theme.border;
         let primary = theme.primary;
         let primary_fg = theme.primary_foreground;
         let fg = theme.foreground;
         let muted = theme.muted_foreground;
         let danger = theme.danger;
-        let (bubble_bg, bubble_fg) = if outgoing {
-            (primary, primary_fg)
+        let (bubble_bg, bubble_border, bubble_fg) = if outgoing {
+            (primary, None, primary_fg)
         } else if let Some(colors) = sender_colors {
-            (colors.tint, fg)
+            (colors.tint, Some(colors.border), fg)
         } else {
-            (secondary, fg)
+            (secondary, Some(border), fg)
+        };
+        let outer_r = views::RADIUS_CARD;
+        let inner_r = px(4.);
+        let (r_tl, r_tr, r_bl, r_br) = if outgoing {
+            (
+                outer_r,
+                if cluster_start { outer_r } else { inner_r },
+                outer_r,
+                if cluster_end { outer_r } else { inner_r },
+            )
+        } else {
+            (
+                if cluster_start { outer_r } else { inner_r },
+                outer_r,
+                if cluster_end { outer_r } else { inner_r },
+                outer_r,
+            )
         };
         let bubble = div()
             .id(("bubble", row_id))
             .test_support()
             .px(px(12.))
             .py(px(8.))
-            .rounded(views::RADIUS_CARD)
+            .rounded_tl(r_tl)
+            .rounded_tr(r_tr)
+            .rounded_bl(r_bl)
+            .rounded_br(r_br)
             .bg(bubble_bg)
+            .when_some(bubble_border, |d, c| d.border_1().border_color(c))
             .text_color(bubble_fg)
             .aria_description(hover.clone())
             .tooltip(move |window, cx| {
@@ -1402,12 +2223,159 @@ impl RenderOnce for Bubble {
             })
             .child(views::text(message.text));
 
-        div()
+        let ui_copy = ui.clone();
+        let chat_mention = chat.clone();
+        let quick_mention_sender = mention_sender.clone();
+        let ui_quick_retry = ui.clone();
+        let quick_retry_node = node.clone();
+        let quick_actions = div()
+            .id(("quick-actions", row_id))
+            .test_support()
+            .flex_none()
+            .invisible()
+            .group_hover("msg-row", |s| s.visible())
+            .bg(popover)
+            .border_1()
+            .border_color(border)
+            .rounded(views::RADIUS_CONTROL)
+            .shadow_sm()
+            .p(px(2.))
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .child(
+                Button::new(("quick-copy", row_id))
+                    .ghost()
+                    .xsmall()
+                    .icon(views::extra_icon(AssetIconName::Copy))
+                    .accessibility_label("Copy message")
+                    .tooltip("Copy message")
+                    .on_click(move |_, _, cx| {
+                        ui_copy.update(cx, |ui, cx| ui.copy(&copy_text, cx));
+                    }),
+            )
+            .when_some(quick_mention_sender, |d, mention| {
+                let label = format!("Mention @{mention}");
+
+                d.child(
+                    Button::new(("quick-mention", row_id))
+                        .ghost()
+                        .xsmall()
+                        .icon(views::extra_icon(AssetIconName::AtSign))
+                        .accessibility_label(label.clone())
+                        .tooltip(label)
+                        .on_click(move |_, window, cx| {
+                            chat_mention.update(cx, |this, cx| {
+                                this.composer.update(cx, |composer, cx| {
+                                    composer.insert_mention(&mention, window, cx)
+                                });
+                            });
+                        }),
+                )
+            })
+            .when(can_retry, |d| {
+                d.child(
+                    Button::new(("quick-retry", row_id))
+                        .ghost()
+                        .xsmall()
+                        .icon(views::extra_icon(AssetIconName::RotateCcw))
+                        .accessibility_label("Retry message")
+                        .tooltip("Retry")
+                        .on_click(move |_, _, cx| {
+                            if let Some(node) = &quick_retry_node {
+                                ui_quick_retry.read(cx).send_guarded(
+                                    node,
+                                    Guard::Node,
+                                    Command::Retry { message_id: id },
+                                );
+                            }
+                        }),
+                )
+            });
+
+        let avatar_name = (is_channel && !outgoing).then(|| sender.clone()).flatten();
+        let sender_header = cluster_start.then(|| sender.zip(sender_colors)).flatten();
+        let bubble_col = div()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .when(outgoing, |d| d.items_end())
+            .when(!outgoing, |d| d.items_start())
+            .when_some(sender_header, |d, (sender, colors)| {
+                d.child(
+                    div()
+                        .px(px(4.))
+                        .pb(px(2.))
+                        .text_size(views::TEXT_CAPTION)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(colors.name)
+                        .child(views::text(sender)),
+                )
+            })
+            .child(
+                div()
+                    .when(flash, |d| {
+                        d.p(px(2.))
+                            .rounded(views::RADIUS_CARD + px(2.))
+                            .border_2()
+                            .border_color(primary)
+                    })
+                    .child(bubble),
+            )
+            .when(show_meta, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .px(px(4.))
+                        .pt(px(2.))
+                        .text_size(views::TEXT_EYEBROW)
+                        .text_color(muted)
+                        .child(views::text(clock))
+                        .when(outgoing && !glyph.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .id(("msg-status", row_id))
+                                    .test_support()
+                                    .when(failed, |d| {
+                                        d.text_color(danger).font_weight(FontWeight::BOLD)
+                                    })
+                                    .when_some(status_tip, |d, tip| {
+                                        d.aria_description(tip).tooltip(move |window, cx| {
+                                            Tooltip::element(move |_, _| views::text(tip))
+                                                .build(window, cx)
+                                        })
+                                    })
+                                    .child(views::text(glyph)),
+                            )
+                        })
+                        .when(failed, |d| {
+                            d.child(views::labelled(
+                                Button::new(("retry", row_id))
+                                    .secondary()
+                                    .xsmall()
+                                    .label("Retry")
+                                    .on_click(move |_, _, cx| {
+                                        if let Some(node) = &node {
+                                            ui.read(cx).send_guarded(
+                                                node,
+                                                Guard::Node,
+                                                Command::Retry { message_id: id },
+                                            );
+                                        }
+                                    }),
+                                "Retry",
+                            ))
+                        }),
+                )
+            });
+
+        let msg_block = div()
             .id(("msg", row_id))
             .test_support()
             .relative()
             .flex()
-            .flex_col()
             .max_w(relative(0.7))
             .on_mouse_down(MouseButton::Right, move |evt, window, cx| {
                 cx.stop_propagation();
@@ -1422,9 +2390,8 @@ impl RenderOnce for Bubble {
 
                 chat.update(cx, |this, cx| this.open_menu(menu, window, cx));
             })
-            .when(outgoing, |d| d.self_end().items_end())
             .when(!outgoing, |d| {
-                d.self_start().items_start().child(
+                d.child(
                     div()
                         .id(("incoming", row_id))
                         .test_support()
@@ -1449,73 +2416,41 @@ impl RenderOnce for Bubble {
                         .absolute()
                         .size_0(),
                 )
-            })
-            .when_some(sender.zip(sender_colors), |d, (sender, colors)| {
-                d.child(
-                    div()
-                        .px(px(4.))
-                        .pb(px(2.))
-                        .text_size(views::TEXT_CAPTION)
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(colors.name)
-                        .child(views::text(sender)),
-                )
-            })
-            .child(
-                div()
-                    .when(flash, |d| {
-                        d.p(px(2.))
-                            .rounded(views::RADIUS_CARD + px(2.))
-                            .border_2()
-                            .border_color(primary)
-                    })
-                    .child(bubble),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .px(px(4.))
-                    .pt(px(2.))
-                    .text_size(views::TEXT_EYEBROW)
-                    .text_color(muted)
-                    .child(views::text(clock))
-                    .when(outgoing && !glyph.is_empty(), |d| {
-                        d.child(
-                            div()
-                                .id(("msg-status", row_id))
-                                .when(failed, |d| {
-                                    d.text_color(danger).font_weight(FontWeight::BOLD)
-                                })
-                                .when_some(status_tip, |d, tip| {
-                                    d.aria_description(tip).tooltip(move |window, cx| {
-                                        Tooltip::element(move |_, _| views::text(tip))
-                                            .build(window, cx)
-                                    })
-                                })
-                                .child(views::text(glyph)),
-                        )
-                    })
-                    .when(failed, |d| {
-                        d.child(views::labelled(
-                            Button::new(("retry", row_id))
-                                .secondary()
-                                .xsmall()
-                                .label("Retry")
-                                .on_click(move |_, _, cx| {
-                                    if let Some(node) = &node {
-                                        ui.read(cx).send_guarded(
-                                            node,
-                                            Guard::Node,
-                                            Command::Retry { message_id: id },
-                                        );
-                                    }
-                                }),
-                            "Retry",
-                        ))
-                    }),
-            )
+            });
+
+        let msg_block = if is_channel && !outgoing {
+            msg_block
+                .flex_row()
+                .items_start()
+                .gap(px(8.))
+                .child(if cluster_start {
+                    if let Some(name) = avatar_name.as_deref() {
+                        div()
+                            .flex_none()
+                            .pt(px(2.))
+                            .child(views::monogram_avatar(name, 28., bg, cx))
+                    } else {
+                        div().flex_none().w(px(28.)).h(px(1.))
+                    }
+                } else {
+                    div().flex_none().w(px(28.)).h(px(1.))
+                })
+                .child(bubble_col)
+        } else {
+            msg_block
+                .flex_col()
+                .when(outgoing, |d| d.items_end())
+                .when(!outgoing, |d| d.items_start())
+                .child(bubble_col)
+        };
+
+        let row = div().w_full().flex().items_start().gap(px(6.));
+
+        if outgoing {
+            row.justify_end().child(quick_actions).child(msg_block)
+        } else {
+            row.child(msg_block).child(quick_actions)
+        }
     }
 }
 
@@ -1555,6 +2490,50 @@ mod tests {
                 Some("Failed to send")
             );
             assert_eq!(status_tooltip(DeliveryStatus::Received), None);
+        }
+    }
+
+    mod chat_craft_and_perf {
+        use super::*;
+
+        fn sample_msg(id: i64, direction: Direction, sender: Option<&str>, ts: u32) -> Message {
+            Message {
+                id,
+                thread: ThreadId::Channel(0),
+                direction,
+                sender: sender.map(str::to_string),
+                text: format!("msg {id}"),
+                sender_ts: ts,
+                received_at: i64::from(ts),
+                path_len: None,
+                snr: None,
+                status: DeliveryStatus::Received,
+            }
+        }
+
+        #[test]
+        fn clusters_with_rules() {
+            let day_a = NaiveDate::from_ymd_opt(2026, 12, 5).unwrap();
+            let day_b = NaiveDate::from_ymd_opt(2026, 12, 6).unwrap();
+            let base = 1_765_000_000_u32;
+
+            let m0 = sample_msg(1, Direction::In, Some("Alice"), base);
+            let m_same_ts = sample_msg(2, Direction::In, Some("Alice"), base);
+            let m_300 = sample_msg(3, Direction::In, Some("Alice"), base + 300);
+            let m_301 = sample_msg(4, Direction::In, Some("Alice"), base + 301);
+            let m_back = sample_msg(5, Direction::In, Some("Alice"), base - 1);
+            let m_other_sender = sample_msg(6, Direction::In, Some("Bob"), base + 10);
+            let m_no_sender = sample_msg(7, Direction::In, None, base + 10);
+            let m_out = sample_msg(8, Direction::Out, Some("Alice"), base + 10);
+
+            assert!(clusters_with(&m0, &m_same_ts, day_a, day_a));
+            assert!(clusters_with(&m0, &m_300, day_a, day_a));
+            assert!(!clusters_with(&m0, &m_301, day_a, day_a));
+            assert!(!clusters_with(&m0, &m_same_ts, day_a, day_b));
+            assert!(!clusters_with(&m0, &m_back, day_a, day_a));
+            assert!(!clusters_with(&m0, &m_other_sender, day_a, day_a));
+            assert!(!clusters_with(&m0, &m_no_sender, day_a, day_a));
+            assert!(!clusters_with(&m0, &m_out, day_a, day_a));
         }
     }
 }
