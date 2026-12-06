@@ -4,7 +4,9 @@
 //! results follow the machine's time zone.
 
 use chrono::{DateTime, Local, NaiveDate, TimeZone};
-use gpui_kit::{Hsla, Rgba};
+use gpui_kit::Hsla;
+#[cfg(test)]
+use gpui_kit::Rgba;
 use hedgerow_core::model::{DeliveryStatus, Message};
 
 use crate::theme;
@@ -25,21 +27,27 @@ const BATTERY_EMPTY_MV: u16 = 3300;
 const BATTERY_FULL_MV: u16 = 4200;
 
 /// Sender label lightness in light mode (percent) and chroma.
+#[cfg(test)]
 const NAME_LIGHT: (u8, f64) = (48, 0.08);
 
 /// Sender label lightness in dark mode (percent) and chroma.
+#[cfg(test)]
 const NAME_DARK: (u8, f64) = (78, 0.11);
 
 /// Bubble tint colour (percent lightness, chroma).
+#[cfg(test)]
 const TINT: (u8, f64) = (70, 0.11);
 
 /// Share of [`TINT`] mixed into the raised surface (percent).
+#[cfg(test)]
 const TINT_MIX: u8 = 20;
 
 /// A colour as three channels, in whatever space the caller says.
+#[cfg(test)]
 type Rgb = [f64; 3];
 
 /// Sender label and bubble background colours for an incoming channel message.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct NameColors {
     /// Colour for the sender name label.
@@ -63,10 +71,6 @@ pub struct PillColors {
 /// Theme-harmonized sender name, bubble tint, and hairline border colours for
 /// an incoming channel message.
 #[derive(Clone, Copy, Debug, PartialEq)]
-#[allow(
-    dead_code,
-    reason = "shared colour primitive for channel message bubbles"
-)]
 pub struct BubbleColors {
     /// Sender name colour verified to meet WCAG 4.5:1 contrast against the chat
     /// background.
@@ -79,6 +83,7 @@ pub struct BubbleColors {
 }
 
 /// Decodes a gamma-encoded sRGB channel to linear light.
+#[cfg(test)]
 fn decode(c: f64) -> f64 {
     if c <= 0.04045 {
         c / 12.92
@@ -88,6 +93,7 @@ fn decode(c: f64) -> f64 {
 }
 
 /// Encodes a linear-light sRGB channel to gamma-encoded sRGB, clamped to `0..=1`.
+#[cfg(test)]
 fn encode(c: f64) -> f64 {
     let c = c.clamp(0.0, 1.0);
 
@@ -99,11 +105,13 @@ fn encode(c: f64) -> f64 {
 }
 
 /// Linear-light channels of gamma-encoded ones.
+#[cfg(test)]
 fn linear(encoded: Rgb) -> Rgb {
     encoded.map(decode)
 }
 
 /// Linear sRGB to OKLab (Ottosson).
+#[cfg(test)]
 fn to_oklab([r, g, b]: Rgb) -> Rgb {
     let l = (0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b).cbrt();
     let m = (0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b).cbrt();
@@ -117,6 +125,7 @@ fn to_oklab([r, g, b]: Rgb) -> Rgb {
 }
 
 /// OKLab to linear sRGB (Ottosson), without any clamping.
+#[cfg(test)]
 fn from_oklab([lightness, a, b]: Rgb) -> Rgb {
     let l = (lightness + 0.3963377774 * a + 0.2158037573 * b).powi(3);
     let m = (lightness - 0.1055613458 * a - 0.0638541728 * b).powi(3);
@@ -130,6 +139,7 @@ fn from_oklab([lightness, a, b]: Rgb) -> Rgb {
 }
 
 /// `oklch(lightness% chroma hue)` as OKLab.
+#[cfg(test)]
 fn oklch((lightness, chroma): (u8, f64), hue: u16) -> Rgb {
     let radians = f64::from(hue).to_radians();
 
@@ -141,6 +151,7 @@ fn oklch((lightness, chroma): (u8, f64), hue: u16) -> Rgb {
 }
 
 /// Converts a linear sRGB triple to an opaque GPUI [`Hsla`] colour.
+#[cfg(test)]
 fn linear_to_hsla(channels: Rgb) -> Hsla {
     let [r, g, b] = channels.map(|c| encode(c) as f32);
 
@@ -148,6 +159,7 @@ fn linear_to_hsla(channels: Rgb) -> Hsla {
 }
 
 /// Converts a GPUI [`Hsla`] colour to linear sRGB channels.
+#[cfg(test)]
 fn hsla_to_linear(color: Hsla) -> Rgb {
     let rgb = color.to_rgb();
 
@@ -333,6 +345,7 @@ pub fn sender_bubble_colors(
 }
 
 /// A stable hue (0..360) for `name`, from a 32-bit FNV-1a hash.
+#[cfg(test)]
 pub fn name_hue(name: &str) -> u16 {
     let hash = name.bytes().fold(0x811c_9dc5_u32, |hash, byte| {
         (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)
@@ -349,6 +362,7 @@ pub fn name_hue(name: &str) -> u16 {
 /// [`TINT`] in OKLab into `raised` (the theme's `secondary` surface). The
 /// contrast test in this module checks both colours across the supported
 /// themes.
+#[cfg(test)]
 pub fn name_colors(name: &str, dark: bool, raised: Hsla) -> NameColors {
     let hue = name_hue(name);
     let label = if dark { NAME_DARK } else { NAME_LIGHT };

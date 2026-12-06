@@ -190,7 +190,6 @@ pub(crate) fn clusters_with(
 /// Theme colour signature governing pre-computed bubble styles.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct ThemeSig {
-    dark: bool,
     secondary: Hsla,
     background: Hsla,
     foreground: Hsla,
@@ -200,7 +199,6 @@ struct ThemeSig {
 impl ThemeSig {
     fn from_theme(theme: &KitTheme) -> Self {
         Self {
-            dark: theme.is_dark(),
             secondary: theme.secondary,
             background: theme.background,
             foreground: theme.foreground,
@@ -275,20 +273,9 @@ struct RowsCacheKey {
     theme: ThemeSig,
 }
 
-/// Computes bubble colours for a channel sender from the theme's 6-hue semantic
-/// palette, falling back to OKLab hue derivation if the palette has collapsed
-/// to a single colour.
+/// Computes contrast-verified bubble colours for a channel sender from the
+/// theme's 6-hue semantic palette.
 fn sender_colors_for(name: &str, theme: &ThemeSig) -> BubbleColors {
-    if theme.palette.iter().all(|&c| c == theme.palette[0]) {
-        let fallback = format::name_colors(name, theme.dark, theme.secondary);
-
-        return BubbleColors {
-            name: fallback.name,
-            tint: fallback.tint,
-            border: theme.secondary,
-        };
-    }
-
     format::sender_bubble_colors(
         name,
         &theme.palette,
@@ -2534,6 +2521,33 @@ mod tests {
             assert!(!clusters_with(&m0, &m_other_sender, day_a, day_a));
             assert!(!clusters_with(&m0, &m_no_sender, day_a, day_a));
             assert!(!clusters_with(&m0, &m_out, day_a, day_a));
+        }
+
+        #[test]
+        fn collapsed_monochrome_palette_preserves_sender_contrast() {
+            let bg: Hsla = gpui_kit::rgb(0x555555).into();
+            let secondary: Hsla = gpui_kit::rgb(0x606060).into();
+            let fg: Hsla = gpui_kit::rgb(0xffffff).into();
+            let collapsed: Hsla = gpui_kit::rgb(0xbbbbbb).into();
+            let sig = ThemeSig {
+                secondary,
+                background: bg,
+                foreground: fg,
+                palette: [collapsed; 6],
+            };
+
+            let colors = sender_colors_for("Alice", &sig);
+            let name_contrast = crate::theme::contrast_ratio(colors.name, bg);
+            let body_contrast = crate::theme::contrast_ratio(fg, colors.tint);
+
+            assert!(
+                name_contrast >= 4.5,
+                "collapsed monochrome theme must preserve >= 4.5:1 sender-name contrast (got {name_contrast:.3})"
+            );
+            assert!(
+                body_contrast >= 4.5,
+                "collapsed monochrome theme must preserve >= 4.5:1 body contrast (got {body_contrast:.3})"
+            );
         }
     }
 }
