@@ -1845,3 +1845,827 @@ fn deferred_incoming_read_and_reveal_callbacks_recheck_focus_and_channel_at_deli
         drop(retained_chat);
     }
 }
+
+mod chat_craft_and_perf {
+    use hedgerow_core::model::{Contact, ContactKind, NotifyMode};
+
+    use super::*;
+    use crate::format;
+
+    #[gpui_kit::test]
+    fn header_and_message_reloads_are_domain_scoped(cx: &mut TestAppContext) {
+        let f = setup("thread:channel:0", cx);
+        let node = device(cx, &f).node_id;
+
+        assert!(
+            texts_in(cx, f.window, "pane-head")
+                .iter()
+                .any(|t| t == "Public · Slot 0"),
+            "channel header must display kind and slot metadata"
+        );
+
+        let (hdr_before, full_before, inc_before) = cx.update(|cx| {
+            let chat = f.shell.read(cx).chat_entity().expect("mounted chat");
+            let c = chat.read(cx);
+
+            (
+                c.header_reloads(),
+                c.full_page_reloads(),
+                c.incremental_queries(),
+            )
+        });
+
+        // Unrelated contact update must trigger zero header and zero message
+        // reloads in an open channel thread.
+        in_app(cx, &f, |ui, cx| {
+            let updated = Contact {
+                public_key: "b2".repeat(32),
+                name: "Bob Updated".into(),
+                kind: ContactKind::Chat,
+                path_len: 0,
+                last_advert: 1_760_000_200,
+                lat: 0,
+                lon: 0,
+                last_modified: 999,
+            };
+
+            ui.store.upsert_contacts(&node, &[updated]).unwrap();
+            ui.bump(cx);
+        });
+        settle(cx, f.window);
+
+        let (hdr_after, full_after, inc_after) = cx.update(|cx| {
+            let chat = f.shell.read(cx).chat_entity().expect("mounted chat");
+            let c = chat.read(cx);
+
+            (
+                c.header_reloads(),
+                c.full_page_reloads(),
+                c.incremental_queries(),
+            )
+        });
+
+        assert_eq!(
+            hdr_after, hdr_before,
+            "unrelated contacts update must not reload a channel header"
+        );
+        assert_eq!(
+            full_after, full_before,
+            "unrelated contacts update must not reload channel messages"
+        );
+        assert_eq!(
+            inc_after, inc_before,
+            "unrelated contacts update must not run incremental message queries"
+        );
+
+        // Open Alice's DM thread and rename her: the DM header must refresh via
+        // `contacts_rev`.
+        in_app(cx, &f, |ui, cx| ui.select(alice(), cx));
+        settle(cx, f.window);
+
+        assert_eq!(chat_title(cx, &f), "Alice");
+        assert!(
+            texts_in(cx, f.window, "pane-head")
+                .iter()
+                .any(|t| t == "Chat · 2 hops"),
+            "DM header must display contact kind and route"
+        );
+
+        let dm_hdr_before = cx.update(|cx| {
+            f.shell
+                .read(cx)
+                .chat_entity()
+                .expect("mounted DM chat")
+                .read(cx)
+                .header_reloads()
+        });
+
+        in_app(cx, &f, |ui, cx| {
+            let renamed = Contact {
+                public_key: "a1".repeat(32),
+                name: "Alice Renamed".into(),
+                kind: ContactKind::Chat,
+                path_len: 1,
+                last_advert: 1_760_000_300,
+                lat: 0,
+                lon: 0,
+                last_modified: 1000,
+            };
+
+            ui.store.upsert_contacts(&node, &[renamed]).unwrap();
+            ui.bump(cx);
+        });
+        settle(cx, f.window);
+
+        let dm_hdr_after = cx.update(|cx| {
+            f.shell
+                .read(cx)
+                .chat_entity()
+                .expect("mounted DM chat")
+                .read(cx)
+                .header_reloads()
+        });
+
+        assert_eq!(chat_title(cx, &f), "Alice Renamed");
+        assert!(
+            texts_in(cx, f.window, "pane-head")
+                .iter()
+                .any(|t| t == "Chat · 1 hop"),
+            "DM header detail must refresh after contact update"
+        );
+        assert_eq!(
+            dm_hdr_after,
+            dm_hdr_before + 1,
+            "DM header must reload exactly once after contact rename"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn chat_cache_reuses_messages_and_header_on_switch_back_and_refreshes_when_stale(
+        cx: &mut TestAppContext,
+    ) {
+        let f = setup("thread:channel:0", cx);
+        let node = device(cx, &f).node_id;
+        let expected_ids = cx.update(|cx| {
+            f.shell
+                .read(cx)
+                .chat_loaded_message_ids(cx)
+                .expect("channel 0 ids")
+        });
+
+        // Switch away to channel 1 and back to channel 0: both messages and
+        // header must come from `Ui::chat_cache` with zero SQLite queries.
+        in_app(cx, &f, |ui, cx| ui.select(ThreadId::Channel(1), cx));
+        settle(cx, f.window);
+        in_app(cx, &f, |ui, cx| ui.select(ThreadId::Channel(0), cx));
+        settle(cx, f.window);
+
+        let (full_reloads, inc_queries, hdr_reloads, ids_after_hit) = cx.update(|cx| {
+            let chat = f.shell.read(cx).chat_entity().expect("remounted chat");
+            let c = chat.read(cx);
+
+            (
+                c.full_page_reloads(),
+                c.incremental_queries(),
+                c.header_reloads(),
+                c.loaded_message_ids(),
+            )
+        });
+
+        assert_eq!(
+            full_reloads, 0,
+            "switch-back must hit Ui::chat_cache with zero message page reloads"
+        );
+        assert_eq!(
+            inc_queries, 0,
+            "switch-back with unchanged revisions must run zero incremental queries"
+        );
+        assert_eq!(
+            hdr_reloads, 0,
+            "switch-back must reuse cached header with zero SQLite queries"
+        );
+        assert_eq!(ids_after_hit, expected_ids);
+        assert_eq!(chat_title(cx, &f), "Public");
+
+        // Switch away, insert a new message into channel 0, and switch back:
+        // messages must reload fresh while the header still hits cache.
+        in_app(cx, &f, |ui, cx| ui.select(ThreadId::Channel(1), cx));
+        settle(cx, f.window);
+
+        let fresh_id = in_app(cx, &f, |ui, cx| {
+            let id = ui
+                .store
+                .insert_message(&node, &incoming("arrived while away"))
+                .unwrap()
+                .unwrap();
+
+            ui.bump(cx);
+
+            id
+        });
+
+        settle(cx, f.window);
+        in_app(cx, &f, |ui, cx| ui.select(ThreadId::Channel(0), cx));
+        settle(cx, f.window);
+
+        let (stale_full_reloads, stale_hdr_reloads, fresh_ids) = cx.update(|cx| {
+            let chat = f.shell.read(cx).chat_entity().expect("reloaded chat");
+            let c = chat.read(cx);
+
+            (
+                c.full_page_reloads(),
+                c.header_reloads(),
+                c.loaded_message_ids(),
+            )
+        });
+
+        assert!(
+            fresh_ids.contains(&fresh_id),
+            "switch-back after arrival must display the newly arrived message"
+        );
+        assert_eq!(
+            stale_full_reloads, 1,
+            "stale chat cache entry must reload messages from SQLite"
+        );
+        assert_eq!(
+            stale_hdr_reloads, 0,
+            "channel header must still hit cache when only messages changed"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn incremental_messages_since_handles_zero_one_and_multi_day_batch_and_promotes_cache(
+        cx: &mut TestAppContext,
+    ) {
+        let f = setup("thread:channel:0", cx);
+        let node = device(cx, &f).node_id;
+        let last_ts = cx.update(|cx| {
+            let ui = f.ui.read(cx);
+            let msgs = ui
+                .store
+                .messages(&node, &ThreadId::Channel(0), 100)
+                .unwrap();
+
+            format::display_ts(msgs.last().expect("demo channel 0 has messages"))
+        });
+
+        let (full_before, inc_before, rows_before) = cx.update(|cx| {
+            let chat = f.shell.read(cx).chat_entity().expect("mounted chat");
+            let c = chat.read(cx);
+
+            (
+                c.full_page_reloads(),
+                c.incremental_queries(),
+                c.row_count(),
+            )
+        });
+
+        // 0 arrivals in THIS thread (insert into channel 1 instead).
+        in_app(cx, &f, |ui, cx| {
+            let other = NewMessage {
+                thread: ThreadId::Channel(1),
+                ..incoming("message in channel 1")
+            };
+
+            ui.store.insert_message(&node, &other).unwrap();
+            ui.bump(cx);
+        });
+        settle(cx, f.window);
+
+        let (full_0, inc_0, rows_0, splice_0, exact_0) = cx.update(|cx| {
+            let chat = f.shell.read(cx).chat_entity().expect("mounted chat");
+            let c = chat.read(cx);
+
+            (
+                c.full_page_reloads(),
+                c.incremental_queries(),
+                c.row_count(),
+                c.last_incremental_splice(),
+                c.rows_match_full_rebuild(cx),
+            )
+        });
+
+        assert_eq!(full_0, full_before);
+        assert_eq!(inc_0, inc_before + 1);
+        assert_eq!(rows_0, rows_before);
+        assert_eq!(splice_0, None);
+        assert!(exact_0);
+
+        // 1 arrival in THIS thread on the same local day, clustering with Alice.
+        let one_id = in_app(cx, &f, |ui, cx| {
+            let msg = NewMessage {
+                thread: ThreadId::Channel(0),
+                direction: Direction::In,
+                sender: Some("Alice".into()),
+                text: "clustered same-day follow-up".into(),
+                sender_ts: u32::try_from(last_ts).unwrap(),
+                received_at: last_ts,
+                path_len: None,
+                snr: None,
+                status: DeliveryStatus::Received,
+            };
+            let id = ui.store.insert_message(&node, &msg).unwrap().unwrap();
+
+            ui.bump(cx);
+
+            id
+        });
+        settle(cx, f.window);
+
+        let (full_1, inc_1, rows_1, list_len_1, splice_1, exact_1) = cx.update(|cx| {
+            let chat = f.shell.read(cx).chat_entity().expect("mounted chat");
+            let c = chat.read(cx);
+
+            (
+                c.full_page_reloads(),
+                c.incremental_queries(),
+                c.row_count(),
+                c.list_state().item_count(),
+                c.last_incremental_splice(),
+                c.rows_match_full_rebuild(cx),
+            )
+        });
+
+        assert_eq!(full_1, full_before);
+        assert_eq!(inc_1, inc_before + 2);
+        assert_eq!(splice_1, Some(1));
+        assert_eq!(rows_1, rows_before + 1);
+        assert_eq!(list_len_1, rows_1);
+        assert!(
+            exact_1,
+            "1-message incremental append must match build_rows"
+        );
+
+        // 2 arrivals in one batch spanning TWO different new local days:
+        // must splice exactly 4 rendered rows (2 Day + 2 Bubble).
+        let day1_ts = last_ts + 86_400;
+        let day2_ts = last_ts + 2 * 86_400;
+        let (id_day1, id_day2) = in_app(cx, &f, |ui, cx| {
+            let m1 = NewMessage {
+                thread: ThreadId::Channel(0),
+                direction: Direction::In,
+                sender: Some("Bob".into()),
+                text: "next day message".into(),
+                sender_ts: u32::try_from(day1_ts).unwrap(),
+                received_at: day1_ts,
+                path_len: None,
+                snr: None,
+                status: DeliveryStatus::Received,
+            };
+            let m2 = NewMessage {
+                thread: ThreadId::Channel(0),
+                direction: Direction::In,
+                sender: Some("Carol".into()),
+                text: "two days later message".into(),
+                sender_ts: u32::try_from(day2_ts).unwrap(),
+                received_at: day2_ts,
+                path_len: None,
+                snr: None,
+                status: DeliveryStatus::Received,
+            };
+            let id1 = ui.store.insert_message(&node, &m1).unwrap().unwrap();
+            let id2 = ui.store.insert_message(&node, &m2).unwrap().unwrap();
+
+            ui.bump(cx);
+
+            (id1, id2)
+        });
+        settle(cx, f.window);
+
+        let (full_2, inc_2, rows_2, list_len_2, splice_2, exact_2) = cx.update(|cx| {
+            let chat = f.shell.read(cx).chat_entity().expect("mounted chat");
+            let c = chat.read(cx);
+
+            (
+                c.full_page_reloads(),
+                c.incremental_queries(),
+                c.row_count(),
+                c.list_state().item_count(),
+                c.last_incremental_splice(),
+                c.rows_match_full_rebuild(cx),
+            )
+        });
+
+        assert_eq!(full_2, full_before);
+        assert_eq!(inc_2, inc_before + 3);
+        assert_eq!(
+            splice_2,
+            Some(4),
+            "2 arrivals across 2 new local days must splice exactly 4 rows (2 Day + 2 Bubble)"
+        );
+        assert_eq!(rows_2, rows_1 + 4);
+        assert_eq!(list_len_2, rows_2);
+        assert!(
+            exact_2,
+            "multi-day incremental append rows must be identical to a full build_rows rebuild"
+        );
+
+        // Incremental append must have promoted updated `Ui::chat_cache`, so
+        // switch-away and switch-back hits cache with zero reloads.
+        in_app(cx, &f, |ui, cx| ui.select(ThreadId::Channel(1), cx));
+        settle(cx, f.window);
+        in_app(cx, &f, |ui, cx| ui.select(ThreadId::Channel(0), cx));
+        settle(cx, f.window);
+
+        let (hit_full, hit_hdr, hit_ids) = cx.update(|cx| {
+            let chat = f.shell.read(cx).chat_entity().expect("remounted chat");
+            let c = chat.read(cx);
+
+            (
+                c.full_page_reloads(),
+                c.header_reloads(),
+                c.loaded_message_ids(),
+            )
+        });
+
+        assert_eq!(
+            hit_full, 0,
+            "switch-back after incremental append must hit promoted Ui::chat_cache"
+        );
+        assert_eq!(hit_hdr, 0);
+        assert!(hit_ids.ends_with(&[one_id, id_day1, id_day2]));
+    }
+
+    #[gpui_kit::test]
+    fn bounded_window_eviction_keeps_limit_and_sets_has_older_without_full_reload(
+        cx: &mut TestAppContext,
+    ) {
+        let f = setup("contacts", cx);
+        let node = device(cx, &f).node_id;
+
+        in_app(cx, &f, |ui, cx| {
+            let now = app::now_secs();
+
+            // 3 demo messages + 497 inserted = exactly 500 (MESSAGE_LIMIT).
+            for n in 0..497 {
+                let mut msg = incoming(&format!("fill window {n}"));
+
+                msg.received_at = now;
+                ui.store.insert_message(&node, &msg).unwrap();
+            }
+
+            ui.bump(cx);
+        });
+
+        in_app(cx, &f, |ui, cx| ui.select(ThreadId::Channel(0), cx));
+        settle(cx, f.window);
+
+        let (loaded_before, has_older_before, full_before, inc_before) = cx.update(|cx| {
+            let chat = f.shell.read(cx).chat_entity().expect("mounted chat");
+            let c = chat.read(cx);
+
+            (
+                c.loaded_message_ids(),
+                c.has_older(),
+                c.full_page_reloads(),
+                c.incremental_queries(),
+            )
+        });
+
+        assert_eq!(loaded_before.len(), 500);
+        assert!(!has_older_before);
+
+        let evicted = [loaded_before[0], loaded_before[1]];
+        let (new1, new2) = in_app(cx, &f, |ui, cx| {
+            let now = app::now_secs();
+            let mut m1 = incoming("overflow arrival 1");
+            let mut m2 = incoming("overflow arrival 2");
+
+            m1.received_at = now;
+            m2.received_at = now;
+
+            let id1 = ui.store.insert_message(&node, &m1).unwrap().unwrap();
+            let id2 = ui.store.insert_message(&node, &m2).unwrap().unwrap();
+
+            ui.bump(cx);
+
+            (id1, id2)
+        });
+        settle(cx, f.window);
+
+        let (loaded_after, has_older_after, full_after, inc_after, exact_after) = cx.update(|cx| {
+            let chat = f.shell.read(cx).chat_entity().expect("mounted chat");
+            let c = chat.read(cx);
+
+            (
+                c.loaded_message_ids(),
+                c.has_older(),
+                c.full_page_reloads(),
+                c.incremental_queries(),
+                c.rows_match_full_rebuild(cx),
+            )
+        });
+
+        assert_eq!(
+            loaded_after.len(),
+            500,
+            "bounded eviction must keep loaded_message_ids().len() == 500"
+        );
+        assert!(
+            !loaded_after.contains(&evicted[0]) && !loaded_after.contains(&evicted[1]),
+            "the 2 oldest messages must be evicted"
+        );
+        assert_eq!(loaded_after[498], new1);
+        assert_eq!(loaded_after[499], new2);
+        assert!(has_older_after, "eviction must set has_older = true");
+        assert_eq!(
+            full_after, full_before,
+            "bounded eviction must rebuild in memory without an extra messages_page query"
+        );
+        assert_eq!(inc_after, inc_before + 1);
+        assert!(exact_after);
+    }
+
+    #[gpui_kit::test]
+    fn same_id_retry_status_updates_immediately_and_sent_channel_rows_keep_incremental_append(
+        cx: &mut TestAppContext,
+    ) {
+        let f = setup(&format!("thread:contact:{}", alice().key()), cx);
+        let node = device(cx, &f).node_id;
+
+        let failed_id = in_app(cx, &f, |ui, cx| {
+            let msg = NewMessage {
+                thread: alice(),
+                direction: Direction::Out,
+                sender: None,
+                text: "retry me".into(),
+                sender_ts: fresh_ts(),
+                received_at: app::now_secs(),
+                path_len: None,
+                snr: None,
+                status: DeliveryStatus::Failed,
+            };
+            let id = ui.store.insert_message(&node, &msg).unwrap().unwrap();
+
+            ui.bump(cx);
+
+            id
+        });
+        let row_id = u64::try_from(failed_id).unwrap();
+
+        settle(cx, f.window);
+        assert_eq!(texts_in(cx, f.window, ("msg-status", row_id)), vec!["!"]);
+
+        for (next_status, expected_glyph) in [
+            (DeliveryStatus::Pending, "◷"),
+            (DeliveryStatus::Sent, "✓"),
+            (DeliveryStatus::Delivered, "✓✓"),
+        ] {
+            in_app(cx, &f, |ui, cx| {
+                ui.store.set_status(failed_id, next_status, None).unwrap();
+                ui.bump(cx);
+            });
+            settle(cx, f.window);
+
+            assert_eq!(
+                texts_in(cx, f.window, ("msg-status", row_id)),
+                vec![expected_glyph],
+                "same-id status transition to {next_status:?} must refresh immediately"
+            );
+        }
+
+        // Terminal `Sent` outgoing channel rows must NOT disable incremental appends.
+        in_app(cx, &f, |ui, cx| ui.select(ThreadId::Channel(0), cx));
+        settle(cx, f.window);
+        in_app(cx, &f, |ui, cx| {
+            let sent_chan = NewMessage {
+                thread: ThreadId::Channel(0),
+                direction: Direction::Out,
+                sender: None,
+                text: "sent channel broadcast".into(),
+                sender_ts: fresh_ts(),
+                received_at: app::now_secs(),
+                path_len: None,
+                snr: None,
+                status: DeliveryStatus::Sent,
+            };
+
+            ui.store.insert_message(&node, &sent_chan).unwrap();
+            ui.bump(cx);
+        });
+        settle(cx, f.window);
+
+        let (full_before, inc_before) = cx.update(|cx| {
+            let chat = f.shell.read(cx).chat_entity().expect("channel chat");
+            let c = chat.read(cx);
+
+            (c.full_page_reloads(), c.incremental_queries())
+        });
+
+        in_app(cx, &f, |ui, cx| {
+            ui.store
+                .insert_message(&node, &incoming("after sent channel row"))
+                .unwrap();
+            ui.bump(cx);
+        });
+        settle(cx, f.window);
+
+        let (full_after, inc_after) = cx.update(|cx| {
+            let chat = f.shell.read(cx).chat_entity().expect("channel chat");
+            let c = chat.read(cx);
+
+            (c.full_page_reloads(), c.incremental_queries())
+        });
+
+        assert_eq!(
+            full_after, full_before,
+            "terminal Sent channel rows must not disable incremental appends"
+        );
+        assert_eq!(inc_after, inc_before + 1);
+    }
+
+    #[gpui_kit::test]
+    fn aria_description_hover_title_preserved_on_non_final_clustered_bubble(
+        cx: &mut TestAppContext,
+    ) {
+        let f = setup("thread:channel:0", cx);
+        let node = device(cx, &f).node_id;
+        let base_ts = app::now_secs();
+        let (m1_id, m2_id) = in_app(cx, &f, |ui, cx| {
+            let m1 = NewMessage {
+                thread: ThreadId::Channel(0),
+                direction: Direction::In,
+                sender: Some("ClusterSender".into()),
+                text: "first in cluster".into(),
+                sender_ts: u32::try_from(base_ts).unwrap(),
+                received_at: base_ts,
+                path_len: Some(2),
+                snr: Some(7.5),
+                status: DeliveryStatus::Received,
+            };
+            let m2 = NewMessage {
+                thread: ThreadId::Channel(0),
+                direction: Direction::In,
+                sender: Some("ClusterSender".into()),
+                text: "second in cluster".into(),
+                sender_ts: u32::try_from(base_ts + 10).unwrap(),
+                received_at: base_ts + 10,
+                path_len: Some(2),
+                snr: Some(7.5),
+                status: DeliveryStatus::Received,
+            };
+            let id1 = ui.store.insert_message(&node, &m1).unwrap().unwrap();
+            let id2 = ui.store.insert_message(&node, &m2).unwrap().unwrap();
+
+            ui.bump(cx);
+
+            (id1, id2)
+        });
+        settle(cx, f.window);
+
+        let (flags1, flags2, stored_m1) = cx.update(|cx| {
+            let chat = f.shell.read(cx).chat_entity().expect("mounted chat");
+            let c = chat.read(cx);
+            let stored = f.ui.read(cx).store.message(&node, m1_id).unwrap().unwrap();
+
+            (c.cluster_flags(m1_id), c.cluster_flags(m2_id), stored)
+        });
+
+        assert_eq!(
+            flags1,
+            Some((true, false)),
+            "first clustered message must be non-final (cluster_start=true, cluster_end=false)"
+        );
+        assert_eq!(flags2, Some((false, true)));
+
+        let m1_key = u64::try_from(m1_id).unwrap();
+        let expected_hover = format::hover_title(&stored_m1);
+        let actual_desc = cx
+            .update_window(f.window, |_, window, _| {
+                window
+                    .find(("bubble", m1_key))
+                    .description()
+                    .map(str::to_string)
+            })
+            .unwrap();
+
+        assert_eq!(
+            actual_desc.as_deref(),
+            Some(expected_hover.as_str()),
+            "non-final clustered bubble must preserve full aria_description hover metadata"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn chat_toggle_mute_toggles_channel_and_dm_notify_mode(cx: &mut TestAppContext) {
+        let f = setup("thread:channel:0", cx);
+        let node = device(cx, &f).node_id;
+
+        assert_eq!(
+            cx.update(|cx| f
+                .ui
+                .read(cx)
+                .store
+                .notify_mode(&node, &ThreadId::Channel(0))
+                .unwrap()),
+            NotifyMode::Default
+        );
+        assert_eq!(
+            cx.update_window(f.window, |_, window, _| {
+                window.find("chat-toggle-mute").label().map(str::to_string)
+            })
+            .unwrap()
+            .as_deref(),
+            Some("Mute conversation")
+        );
+
+        raw_click(cx, f.window, "chat-toggle-mute");
+        settle(cx, f.window);
+
+        assert_eq!(
+            cx.update(|cx| f
+                .ui
+                .read(cx)
+                .store
+                .notify_mode(&node, &ThreadId::Channel(0))
+                .unwrap()),
+            NotifyMode::Mute
+        );
+        assert_eq!(
+            cx.update_window(f.window, |_, window, _| {
+                window.find("chat-toggle-mute").label().map(str::to_string)
+            })
+            .unwrap()
+            .as_deref(),
+            Some("Unmute conversation")
+        );
+
+        raw_click(cx, f.window, "chat-toggle-mute");
+        settle(cx, f.window);
+
+        assert_eq!(
+            cx.update(|cx| f
+                .ui
+                .read(cx)
+                .store
+                .notify_mode(&node, &ThreadId::Channel(0))
+                .unwrap()),
+            NotifyMode::Default
+        );
+
+        // Toggle mute on a direct-message thread as well.
+        in_app(cx, &f, |ui, cx| ui.select(alice(), cx));
+        settle(cx, f.window);
+        assert_eq!(
+            cx.update(|cx| f.ui.read(cx).store.notify_mode(&node, &alice()).unwrap()),
+            NotifyMode::Default
+        );
+
+        raw_click(cx, f.window, "chat-toggle-mute");
+        settle(cx, f.window);
+        assert_eq!(
+            cx.update(|cx| f.ui.read(cx).store.notify_mode(&node, &alice()).unwrap()),
+            NotifyMode::Mute
+        );
+
+        raw_click(cx, f.window, "chat-toggle-mute");
+        settle(cx, f.window);
+        assert_eq!(
+            cx.update(|cx| f.ui.read(cx).store.notify_mode(&node, &alice()).unwrap()),
+            NotifyMode::Default
+        );
+    }
+
+    #[gpui_kit::test]
+    fn deferred_scroll_check_drops_cleanly_after_chat_unmounts(cx: &mut TestAppContext) {
+        let f = setup("contacts", cx);
+        let node = device(cx, &f).node_id;
+
+        in_app(cx, &f, |ui, cx| {
+            for n in 0..40 {
+                ui.store
+                    .insert_message(&node, &incoming(&format!("scroll row {n}")))
+                    .unwrap();
+            }
+
+            ui.select(ThreadId::Channel(0), cx);
+            ui.bump(cx);
+        });
+        settle(cx, f.window);
+
+        // Clone only the Rc counters so no strong `Entity<Chat>` keeps Chat alive.
+        let (dropped, ran) = cx.update(|cx| {
+            let chat = f.shell.read(cx).chat_entity().expect("mounted chat");
+            let c = chat.read(cx);
+
+            (c.scroll_check_dropped(), c.scroll_check_ran())
+        });
+        let ran_before = ran.get();
+
+        // Dispatch a wheel scroll event (queuing `window.defer`) and unmount
+        // `Chat` inside the same window update before deferred effects flush.
+        cx.update_window(f.window, |_, window, cx| {
+            let position = window.find("msgs").bounds().center();
+
+            window.dispatch_event(
+                ScrollEvent {
+                    position,
+                    delta: ScrollDelta::Pixels(point(px(0.), px(400.))),
+                    ..ScrollEvent::default()
+                }
+                .to_platform_input(),
+                cx,
+            );
+            f.ui.update(cx, |ui, cx| {
+                ui.view = View::Contacts;
+                cx.notify();
+            });
+            window.render_frame(cx);
+        })
+        .expect("dispatch scroll and unmount chat");
+        settle(cx, f.window);
+
+        assert_eq!(cx.update(|cx| f.ui.read(cx).view.clone()), View::Contacts);
+        assert!(
+            dropped.get() >= 1,
+            "deferred scroll check must drop cleanly after Chat unmounts (dropped={}, ran={})",
+            dropped.get(),
+            ran.get()
+        );
+        assert_eq!(
+            ran.get(),
+            ran_before,
+            "deferred scroll check must not act after Chat unmounts"
+        );
+    }
+}
