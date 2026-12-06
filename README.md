@@ -38,9 +38,11 @@ servers, repeater administration, and telemetry are not in it yet.
   an archived thread and choose Unarchive to put it back; the next message
   in either direction also brings it back.
 - Keeps every message in a local SQLite database, so history survives
-  restarts and works offline. Single-transaction two-query skip-scan
-  snapshots, split domain revisions, incremental chat appends, and LRU
-  thread switching keep navigation responsive on large histories.
+  restarts and works offline. Single-transaction indexed skip-scan
+  snapshots (iterative two-step range-seek thread discovery plus two
+  indexed lookups per active thread), split domain revisions, incremental
+  chat appends, and LRU thread switching keep navigation responsive on
+  large histories.
 - Searches messages with an SQLite FTS5 trigram index. Type two or more
   characters in the box at the top of the sidebar (or press Ctrl+F, Cmd+F
   on macOS) to list matching messages, newest first, up to 200. Queries of
@@ -223,11 +225,12 @@ cargo run -p hedgerow-core --example probe -- --ble AA:BB:CC:DD:EE:FF
   the attempt finishes.
 - `meshcore-rs` reports a contact capacity of at most 255. The device
   panel shows `≥255` for that value.
-- Views read from single-transaction two-query skip-scan snapshots, split
-  domain revisions, incremental chat appends, and an LRU thread view cache
-  over a dedicated SQLite WAL reader, while FTS5 trigram message search
-  runs off the UI thread; cold cache misses and older-history page loads
-  still read SQLite synchronously.
+- Views read from single-transaction indexed skip-scan snapshots
+  (iterative range-seek thread discovery plus two indexed lookups per
+  active thread), split domain revisions, incremental chat appends, and an
+  LRU thread view cache over a dedicated SQLite WAL reader, while FTS5
+  trigram message search runs off the UI thread; cold cache misses and
+  older-history page loads still read SQLite synchronously.
 - Direct messages are not resent automatically. Use Retry on a failed
   message.
 - Some radios reboot when a program opens their USB serial port. The
