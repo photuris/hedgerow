@@ -14,17 +14,22 @@ servers, repeater administration, and telemetry are not in it yet.
 
 - Connects over Bluetooth LE, USB serial, or TCP (WiFi companion firmware).
   You pick the transport in Settings > Connection.
-- Shows channels and direct-message threads in a sidebar with unread
-  badges, channel previews with sender names, and an interactive connection
-  chip (click to open Device or Connection settings, with a quick Reconnect
-  button when offline). The window title shows the total unread count.
-- Virtualized chat view with day separators, sender names, delivery state
-  for direct messages (pending, sent, delivered, failed), per-thread drafts,
-  "Load older messages" pagination, and smart auto-scroll with a "Jump to
-  latest" pill when scrolled up. Right-click a message to copy its text,
-  mention `@[Sender]` in channels, or Retry a failed send. Each channel
-  sender gets a stable color: the name and a light tint of the bubble share
-  one hue, chosen to keep text readable in light and dark themes.
+- Shows channels and direct-message threads in a sidebar with an inset
+  raised connection status card (click to open Device or Connection
+  settings, with a quick Reconnect button when offline), unread badges,
+  channel previews with sender names, and an inset left active accent rail.
+  The window title shows the total unread count.
+- Virtualized chat view with 5-minute same-author message clustering,
+  circular monogram avatars, hairline-flanked day separators, delivery
+  state for direct messages (pending, sent, delivered, failed), "Load older
+  messages" pagination, and smart auto-scroll with a "Jump to latest" pill
+  when scrolled up. Hover a message for floating quick-actions or
+  right-click to copy its text, mention `@[Sender]` in channels, or Retry a
+  failed send. Each channel sender gets a stable color mapped from the
+  active theme's harmonized 6-hue palette, keeping text readable in both
+  light and dark themes.
+- Unified raised composer card with per-thread drafts, Enter to send
+  (Shift+Enter for a newline), and a live LoRa byte-budget meter.
 - Marks a thread read when you open it. Right-click a thread to mark it
   read or unread, or use "Mark all read".
 - Archives a direct-message thread: right-click it and choose Archive. The
@@ -33,23 +38,28 @@ servers, repeater administration, and telemetry are not in it yet.
   an archived thread and choose Unarchive to put it back; the next message
   in either direction also brings it back.
 - Keeps every message in a local SQLite database, so history survives
-  restarts and works offline.
-- Searches messages. Type two or more characters in the box at the top of
-  the sidebar (or press Ctrl+F, Cmd+F on macOS) to list matching messages,
-  newest first, up to 200. The match covers message text and sender names,
-  and ignores ASCII case. Click a result to open its thread at that
-  message. Click the clear button or press Escape to clear the box and bring
-  back the view you were in.
+  restarts and works offline. Single-transaction two-query skip-scan
+  snapshots, split domain revisions, incremental chat appends, and LRU
+  thread switching keep navigation responsive on large histories.
+- Searches messages with an SQLite FTS5 trigram index. Type two or more
+  characters in the box at the top of the sidebar (or press Ctrl+F, Cmd+F
+  on macOS) to list matching messages, newest first, up to 200. Queries of
+  three or more characters use the FTS5 trigram pre-filter with exact
+  case-insensitive verification over message text and sender names. Click a
+  result to open its thread at that message. Click the clear button or
+  press Escape to clear the box and bring back the view you were in.
 - The sidebar resizes and collapses. Drag the divider between the sidebar
   and the main area to set its width (180 to 480 px, saved in
   `config.toml` as `ui.sidebar_width`). Press Ctrl+B (Cmd+B on macOS) or
   use the panel button to hide or show it. The collapsed state is not
   saved.
-- Keyboard navigation: Alt+Up and Alt+Down cycle conversations,
-  Alt+Shift+Up and Alt+Shift+Down jump between unread conversations,
-  Ctrl+1..Ctrl+9 (Cmd+1..Cmd+9 on macOS) switch directly to a visible
-  thread, and Ctrl+, (Cmd+, on macOS) opens Settings. Buttons with a
-  shortcut show it in their tooltip.
+- Keyboard navigation and Command Palette: press Ctrl+K (Cmd+K on macOS) to
+  open the grouped Command Palette for jumping to threads, contacts, and
+  actions. Alt+Up and Alt+Down cycle conversations, Alt+Shift+Up and
+  Alt+Shift+Down jump between unread conversations, Ctrl+1..Ctrl+9
+  (Cmd+1..Cmd+9 on macOS) switch directly to a visible thread, and Ctrl+,
+  (Cmd+, on macOS) opens Settings. Buttons with a shortcut show it in their
+  tooltip.
 - Raises desktop notifications for direct messages and for channel
   messages that mention your radio's name (`@[Name]` or `@Name`), while
   the window does not have focus. Each conversation raises at most one
@@ -70,7 +80,8 @@ servers, repeater administration, and telemetry are not in it yet.
   coding rate, manual contact adding, advert location, and multiple acks.
   Every change goes through a confirmation dialog that lists it.
 - Follows the Omarchy theme when it is present, else the system light or
-  dark scheme.
+  dark scheme, using theme-harmonized 6-hue chromaticity across sender
+  avatars, role icons, and tinted badges.
 
 ## Layout
 
@@ -212,9 +223,11 @@ cargo run -p hedgerow-core --example probe -- --ble AA:BB:CC:DD:EE:FF
   the attempt finishes.
 - `meshcore-rs` reports a contact capacity of at most 255. The device
   panel shows `≥255` for that value.
-- Views read from revision-keyed caches over a dedicated SQLite WAL reader
-  and message search runs off the UI thread, though initial cache refreshes
-  and chat history loads still read SQLite synchronously on cache misses.
+- Views read from single-transaction two-query skip-scan snapshots, split
+  domain revisions, incremental chat appends, and an LRU thread view cache
+  over a dedicated SQLite WAL reader, while FTS5 trigram message search
+  runs off the UI thread; cold cache misses and older-history page loads
+  still read SQLite synchronously.
 - Direct messages are not resent automatically. Use Retry on a failed
   message.
 - Some radios reboot when a program opens their USB serial port. The
