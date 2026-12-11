@@ -64,9 +64,7 @@ Read `README.md` first. This file holds what the code does not say.
 ## Checks before claiming done
 
 ```sh
-cargo test --workspace
-cargo clippy --workspace --all-targets -- -D warnings
-cargo fmt --all -- --check
+scripts/check.sh
 ```
 
 A GUI smoke run opens a real window. Do it only when a person is watching the
