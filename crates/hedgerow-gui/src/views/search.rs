@@ -334,27 +334,7 @@ impl Render for Search {
                     .gap(px(12.))
                     .border_b_1()
                     .border_color(colors.border)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .text_size(views::TEXT_TITLE)
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .truncate()
-                                    .child(views::text("Search")),
-                            )
-                            .child(
-                                div()
-                                    .text_size(views::TEXT_CAPTION)
-                                    .text_color(colors.muted)
-                                    .truncate()
-                                    .child(views::text(detail)),
-                            ),
-                    ),
+                    .child(views::pane_heading("Search", Some(detail), colors.muted)),
             )
             .child(
                 div()

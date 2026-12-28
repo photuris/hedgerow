@@ -15,8 +15,8 @@ pub mod text;
 pub mod toast;
 
 use gpui_kit::{
-    AnyElement, App, AssetSource as _, ElementId, FontWeight, Hsla, IntoElement,
-    ParentElement as _, Pixels, SharedString, Styled as _,
+    AnyElement, App, AssetSource as _, ElementId, FontWeight, Hsla, InteractiveElement as _,
+    IntoElement, ParentElement as _, Pixels, SharedString, Styled as _, TestSupportExt as _,
     assets::IconName as AssetIconName,
     component::{
         ActiveTheme as _, Icon, Selectable as _, Sizable as _, Theme as KitTheme,
@@ -95,14 +95,20 @@ pub const ROW_H: Pixels = px(32.);
 /// Height of aligned pane header bars.
 pub const BAR_H: Pixels = px(44.);
 
+/// Clear space between the content sheet and the window edge.
+pub const TRAY_GAP: Pixels = px(6.);
+
+/// Tray gap plus the sheet's hairline border.
+pub const SHEET_INSET: Pixels = px(7.);
+
 /// Standard page gutter and padding.
 pub const GUTTER: Pixels = px(16.);
 
 /// Corner radius for buttons, inputs, rows, and menus.
 pub const RADIUS_CONTROL: Pixels = px(8.);
 
-/// Corner radius for navigation items.
-pub const RADIUS_NAV: Pixels = px(10.);
+/// Corner radius for the inset content sheet.
+pub const RADIUS_SHEET: Pixels = px(10.);
 
 /// Corner radius for bubbles, floating cards, and dialogs.
 pub const RADIUS_CARD: Pixels = px(12.);
@@ -205,22 +211,58 @@ pub fn monogram_avatar(name: &str, size_px: f32, surface: Hsla, cx: &App) -> imp
         .child(glyph)
 }
 
-/// Compact raised monospace keycap chip for shortcut hints.
+/// Keep both lines inside a 44px header, including when the title truncates.
+pub fn pane_heading(
+    title: impl Into<SharedString>,
+    detail: Option<String>,
+    muted: Hsla,
+) -> impl IntoElement {
+    div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .id("pane-title")
+                .test_support()
+                .text_size(TEXT_TITLE)
+                .line_height(px(20.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .truncate()
+                .child(text(title)),
+        )
+        .when_some(detail, |d, detail| {
+            d.child(
+                div()
+                    .text_size(TEXT_CAPTION)
+                    .line_height(px(16.))
+                    .text_color(muted)
+                    .truncate()
+                    .child(text(detail)),
+            )
+        })
+}
+
+/// Compact raised keycap for shortcut hints.
 #[allow(dead_code, reason = "shared keycap primitive for shortcut hints")]
 pub fn kbd_badge(chord: impl Into<SharedString>, cx: &App) -> impl IntoElement {
     let theme = cx.theme();
 
     div()
         .flex_none()
+        .flex()
+        .items_center()
+        .h(px(20.))
         .bg(theme.secondary)
         .border_1()
         .border_color(theme.border)
         .rounded(px(4.))
-        .px(px(5.))
-        .py(px(1.))
+        .px(px(4.))
         .text_size(TEXT_EYEBROW)
-        .font_family(theme.mono_font_family.clone())
-        .text_color(theme.muted_foreground)
+        .font_weight(FontWeight::SEMIBOLD)
+        .line_height(px(16.))
+        .text_color(theme.foreground)
         .child(text(chord))
 }
 
@@ -247,13 +289,12 @@ pub fn nav_button(
 
     Button::new(id)
         .ghost()
-        .small()
         .w_full()
         .h(ROW_H)
         .px(px(8.))
         .text_size(TEXT_BODY)
         .font_weight(FontWeight::MEDIUM)
-        .rounded(RADIUS_NAV)
+        .rounded(RADIUS_CONTROL)
         .icon(icon.text_color(icon_color))
         .selected(active)
         .toggled(active)

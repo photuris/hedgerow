@@ -4,6 +4,7 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -12,6 +13,7 @@ use gpui_kit::{
     InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _, Render, Styled as _,
     Subscription, Task, TestSupportExt as _, Window,
     assets::IconName as AssetIconName,
+    base::ResizeHandleState,
     component::{
         ActiveTheme as _, IconName, Sizable as _,
         button::{Button, ButtonVariants as _},
@@ -2202,13 +2204,15 @@ impl Render for Shell {
                 IntoElement::into_any_element,
             ),
         };
-        let main_pane = div()
-            .id("main")
+        let sheet = div()
+            .id("main-sheet")
             .test_support()
-            .key_context("Main")
             .size_full()
-            .min_w_0()
-            .min_h_0()
+            .overflow_hidden()
+            .rounded(views::RADIUS_SHEET)
+            .bg(bg)
+            .border_1()
+            .border_color(theme::mix_hsla(border, 0.72, sidebar_bg))
             .flex()
             .flex_col()
             .when(!sidebar_open, |d| {
@@ -2218,6 +2222,7 @@ impl Render for Shell {
                         .test_support()
                         .flex_none()
                         .h(views::BAR_H)
+                        .pt(px(1.))
                         .px(px(8.))
                         .flex()
                         .items_center()
@@ -2226,7 +2231,7 @@ impl Render for Shell {
                         .child(
                             Button::new("show-sidebar")
                                 .ghost()
-                                .small()
+                                .size(views::CONTROL_H)
                                 .icon(IconName::PanelLeftOpen)
                                 .accessibility_label(show_sidebar_title.clone())
                                 .tooltip(show_sidebar_title)
@@ -2237,8 +2242,46 @@ impl Render for Shell {
                 )
             })
             .child(main_content);
+        let main_pane = div()
+            .id("main")
+            .test_support()
+            .key_context("Main")
+            .size_full()
+            .py(views::TRAY_GAP)
+            .pr(views::TRAY_GAP)
+            .when(!sidebar_open, |d| d.pl(views::TRAY_GAP))
+            .child(sheet);
         let panes = h_resizable("panes")
             .with_state(&self.resizable)
+            .with_handle_appearance(Rc::new(|handle, _, cx| {
+                let (height, opacity) = match handle.state() {
+                    // Returning None restores the toolkit's resting divider.
+                    ResizeHandleState::Idle => return Some(div().into_any_element()),
+                    ResizeHandleState::Hovered => (20., 0.45),
+                    ResizeHandleState::Pressed => (28., 0.70),
+                    ResizeHandleState::Dragging => (44., 0.95),
+                };
+
+                Some(
+                    div()
+                        .h_full()
+                        .w(px(1.))
+                        .flex()
+                        .items_center()
+                        .child(
+                            div()
+                                .id("resize-grip")
+                                .test_support()
+                                .flex_none()
+                                .ml(px(-1.))
+                                .w(px(3.))
+                                .h(px(height))
+                                .rounded_full()
+                                .bg(cx.theme().primary.opacity(opacity)),
+                        )
+                        .into_any_element(),
+                )
+            }))
             .on_resize(move |state, _, cx| {
                 let sizes = state.read(cx).sizes().clone();
 
@@ -2349,7 +2392,7 @@ impl Render for Shell {
             .size_full()
             .flex()
             .flex_col()
-            .bg(bg)
+            .bg(sidebar_bg)
             .text_color(fg)
             .text_size(views::TEXT_BODY)
             .when(resizing, |d| {

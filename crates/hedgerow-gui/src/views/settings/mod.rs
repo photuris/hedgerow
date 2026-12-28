@@ -372,8 +372,12 @@ impl Render for Settings {
         let (ui_test, dirty, compact) = {
             let ui = self.ui.read(cx);
             let dirty = self.draft.read(cx).is_dirty(&ui.config);
-            let sidebar = if ui.sidebar_open { ui.sidebar_width } else { 0 };
-            let pane_width = window.viewport_size().width - px(sidebar as f32);
+            let left = if ui.sidebar_open {
+                px(ui.sidebar_width as f32)
+            } else {
+                views::TRAY_GAP
+            };
+            let pane_width = window.viewport_size().width - left - views::TRAY_GAP - px(2.);
 
             (ui.ui_test, dirty, pane_width < px(NAV_WIDTH + 360.))
         };

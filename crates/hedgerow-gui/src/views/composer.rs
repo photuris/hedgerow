@@ -488,7 +488,7 @@ impl Render for Composer {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(6.))
+                                    .gap(px(4.))
                                     .text_color(muted)
                                     .child(views::kbd_badge("Enter", cx))
                                     .child(views::text("send"))

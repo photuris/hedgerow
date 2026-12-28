@@ -468,6 +468,41 @@ fn has_menu_button(cx: &mut TestAppContext, f: &Fixture, label: &str) -> bool {
 }
 
 #[gpui_kit::test]
+fn sheet_and_controls_align_across_sidebar_collapse(cx: &mut TestAppContext) {
+    let f = setup("thread:channel:0", cx);
+
+    for width in [1440., 360., 620., 375., 1200.] {
+        cx.simulate_window_resize(f.window, gpui_kit::size(px(width), px(800.)));
+        settle(cx, f.window);
+        cx.update_window(f.window, |_, window, _| {
+            let sheet = window.find("main-sheet").bounds();
+            let header = window.find("pane-head").bounds();
+            let open = width >= 620.;
+            let toggle = if open { "hide-sidebar" } else { "show-sidebar" };
+            let button = window.find(toggle).bounds();
+
+            assert_eq!(sheet.top(), px(6.));
+            assert_eq!(sheet.bottom(), px(794.));
+            assert_eq!(sheet.left(), px(if open { 260. } else { 6. }));
+            assert_eq!(sheet.right(), px(width - 6.));
+            assert_eq!(header.size.height, px(44.));
+            assert_eq!(button.size, gpui_kit::size(px(28.), px(28.)));
+            assert_eq!(button.center(), point(px(29.), px(29.)));
+            assert!(window.find("mark-unread").bounds().right() <= sheet.right());
+
+            if open {
+                let search = window.find("search-wrap").bounds();
+
+                assert_eq!(search.size.height, px(28.));
+                assert_eq!(search.center().y, header.center().y);
+                assert_eq!(window.find("nav-settings").bounds().size.height, px(32.));
+            }
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
 fn sidebar_divider_drag_sets_the_width_and_clamps_at_both_ends(cx: &mut TestAppContext) {
     let f = setup("contacts", cx);
 
@@ -475,6 +510,13 @@ fn sidebar_divider_drag_sets_the_width_and_clamps_at_both_ends(cx: &mut TestAppC
     assert_eq!(width_of(cx, &f, "sidebar"), px(260.));
 
     let y = drag_divider(cx, &f, 300.0);
+
+    cx.update_window(f.window, |_, window, _| {
+        let grip = window.find("resize-grip").bounds();
+        assert_eq!(grip.center().y, window.find("sidebar").bounds().center().y);
+        assert_eq!(grip.size.height, px(44.));
+    })
+    .unwrap();
 
     assert_eq!(cx.update(|cx| f.ui.read(cx).sidebar_width), 300);
     assert_eq!(width_of(cx, &f, "sidebar"), px(300.));
@@ -2177,7 +2219,7 @@ mod palette_and_perf_shell {
         );
         assert_eq!(
             texts_in(cx, f.window, "palette-footer"),
-            ["↑↓ navigate", "↵ select", "Esc close"]
+            ["↑↓", "navigate", "↵", "select", "Esc", "close"]
         );
 
         press_key(cx, &f, "escape");
@@ -2312,6 +2354,14 @@ mod palette_and_perf_shell {
         press_key(cx, &f, "down"); // -> #test (1)
         press_key(cx, &f, "down"); // -> #local (2)
         press_key(cx, &f, "up"); // -> #test (1)
+        cx.update_window(f.window, |_, window, _| {
+            let row = window.find(("palette-row", 1usize)).bounds();
+            let cursor = window.find("palette-cursor").bounds();
+
+            assert_eq!(row.size.height, px(32.));
+            assert_eq!(cursor.center().y, row.center().y);
+        })
+        .unwrap();
         press_key(cx, &f, "enter");
 
         assert!(!cx.update(|cx| f.ui.read(cx).palette_open));

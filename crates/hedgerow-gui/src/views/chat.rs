@@ -1908,31 +1908,7 @@ impl Render for Chat {
                     .border_b_1()
                     .border_color(border)
                     .child(header_badge)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .id("pane-title")
-                                    .test_support()
-                                    .text_size(views::TEXT_TITLE)
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .truncate()
-                                    .child(views::text(title)),
-                            )
-                            .when_some(detail, |d, detail| {
-                                d.child(
-                                    div()
-                                        .text_size(views::TEXT_CAPTION)
-                                        .text_color(muted)
-                                        .truncate()
-                                        .child(views::text(detail)),
-                                )
-                            }),
-                    )
+                    .child(views::pane_heading(title, detail, muted))
                     .child(
                         div()
                             .flex_none()
@@ -1942,7 +1918,7 @@ impl Render for Chat {
                             .child(
                                 Button::new("chat-toggle-mute")
                                     .ghost()
-                                    .small()
+                                    .size(views::CONTROL_H)
                                     .icon(views::extra_icon(mute_icon))
                                     .when(is_muted, |b| b.text_color(muted))
                                     .accessibility_label(mute_tip)
@@ -1957,6 +1933,7 @@ impl Render for Chat {
                                 Button::new("mark-unread")
                                     .ghost()
                                     .small()
+                                    .h(views::CONTROL_H)
                                     .label("Mark as unread")
                                     .on_click(move |_, _, cx| {
                                         ui_unread.update(cx, |ui, cx| {

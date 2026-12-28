@@ -209,7 +209,6 @@ impl Sidebar {
 
     /// Renders the top row: collapse button, message search box, and palette trigger.
     fn render_head(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let border = cx.theme().border;
         let hide_title = format!("Hide sidebar ({})", format::chord("B"));
         let search_tip = format!("Search messages ({})", format::chord("F"));
         let palette_tip = format!("Quick switcher ({})", format::chord("K"));
@@ -223,16 +222,15 @@ impl Sidebar {
             .test_support()
             .flex_none()
             .h(views::BAR_H)
-            .px(px(8.))
+            .pl(views::SHEET_INSET + px(8.))
+            .pr(px(8.))
             .gap(px(4.))
             .flex()
             .items_center()
-            .border_b_1()
-            .border_color(border)
             .child(
                 Button::new("hide-sidebar")
                     .ghost()
-                    .small()
+                    .size(views::CONTROL_H)
                     .icon(IconName::PanelLeftClose)
                     .accessibility_label(hide_title.clone())
                     .tooltip(hide_title)
@@ -267,7 +265,7 @@ impl Sidebar {
                 d.child(
                     Button::new("search-clear")
                         .ghost()
-                        .xsmall()
+                        .size(views::CONTROL_H)
                         .icon(IconName::Close)
                         .accessibility_label("Clear search")
                         .tooltip("Clear search (Esc)")
@@ -279,7 +277,7 @@ impl Sidebar {
             .child(
                 Button::new("open-palette")
                     .ghost()
-                    .xsmall()
+                    .size(views::CONTROL_H)
                     .icon(views::extra_icon(AssetIconName::Command))
                     .accessibility_label(palette_tip.clone())
                     .tooltip(palette_tip)
@@ -296,8 +294,8 @@ impl Sidebar {
         let state = ui.state.clone();
         let transport = ui.config.connection.transport;
         let theme = cx.theme();
-        let card_bg = theme.secondary;
-        let muted = theme.muted_foreground;
+        let card_bg = crate::theme::mix_hsla(theme.foreground, 0.03, theme.sidebar);
+        let muted = crate::theme::ensure_contrast(theme.muted_foreground, card_bg, 4.5);
         let hover_bg = theme.list_hover;
         let (badge_bg, badge_fg, connecting, label, battery) = match &state {
             ConnState::Connected(device) => {
@@ -350,12 +348,11 @@ impl Sidebar {
             .test_support()
             .flex_none()
             .mx(px(8.))
-            .my(px(8.))
-            .p(px(8.))
-            .rounded(views::RADIUS_NAV)
+            .mb(px(4.))
+            .px(px(8.))
+            .py(px(4.))
+            .rounded(views::RADIUS_CONTROL)
             .bg(card_bg)
-            .border_1()
-            .border_color(theme.border)
             .flex()
             .items_center()
             .gap(px(8.))
@@ -398,7 +395,9 @@ impl Sidebar {
                         div()
                             .id("conn-name")
                             .test_support()
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(views::TEXT_CAPTION)
+                            .line_height(px(16.))
+                            .font_weight(FontWeight::MEDIUM)
                             .truncate()
                             .child(views::text(name)),
                     )
@@ -411,6 +410,7 @@ impl Sidebar {
                             .gap(px(8.))
                             .min_w_0()
                             .text_size(views::TEXT_CAPTION)
+                            .line_height(px(16.))
                             .text_color(muted)
                             .child(div().min_w_0().truncate().child(views::text(label)))
                             .when_some(battery, |d, (icon_name, pct_text, color)| {
@@ -435,8 +435,9 @@ impl Sidebar {
                 d.child(
                     div().flex_none().child(views::labelled(
                         Button::new("conn-reconnect")
-                            .secondary()
+                            .ghost()
                             .xsmall()
+                            .h(views::CONTROL_H)
                             .label("Reconnect")
                             .on_click(move |_, _, cx| {
                                 cx.stop_propagation();
@@ -469,8 +470,6 @@ impl Sidebar {
         let theme = cx.theme();
         let active_bg = theme.list_active;
         let hover_bg = theme.list_hover;
-        let badge_bg = theme.primary;
-        let badge_fg = theme.primary_foreground;
         let row_surface = if selected { active_bg } else { theme.sidebar };
         let muted = crate::theme::ensure_contrast(theme.muted_foreground, row_surface, 4.5);
         let ui_select = self.ui.clone();
@@ -485,7 +484,13 @@ impl Sidebar {
             .aria_selected(selected)
             .flex_none()
             .w_full()
-            .p(px(8.))
+            .px(px(8.))
+            .py(if preview.is_empty() && unread == 0 {
+                px(4.)
+            } else {
+                px(8.)
+            })
+            .line_height(px(20.))
             .rounded(views::RADIUS_CONTROL)
             .cursor_pointer()
             .when(selected, |d| d.bg(active_bg))
@@ -584,20 +589,26 @@ impl Sidebar {
                                     .flex_1()
                                     .min_w_0()
                                     .text_size(views::TEXT_CAPTION)
+                                    .line_height(px(16.))
                                     .text_color(muted)
                                     .truncate()
                                     .when(!preview.is_empty(), |d| d.child(views::text(preview))),
                             )
                             .when(unread > 0, |d| {
+                                let badge = format::pill_colors(theme.primary, row_surface);
+
                                 d.child(
                                     div()
                                         .flex_none()
                                         .min_w(px(18.))
                                         .px(px(6.))
                                         .rounded(px(9.))
-                                        .bg(badge_bg)
-                                        .text_color(badge_fg)
+                                        .bg(badge.bg)
+                                        .border_1()
+                                        .border_color(badge.border)
+                                        .text_color(badge.fg)
                                         .text_size(views::TEXT_EYEBROW)
+                                        .line_height(px(16.))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .flex()
                                         .items_center()
@@ -1103,6 +1114,7 @@ impl Render for Sidebar {
             .min_h_0()
             .flex()
             .flex_col()
+            .pt(views::SHEET_INSET)
             .child(self.render_head(cx))
             .child(self.render_conn_chip(cx))
             .child(self.render_threads(cx))

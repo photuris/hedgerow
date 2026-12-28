@@ -570,6 +570,7 @@ impl Palette {
         &self,
         logical_ix: usize,
         item: &PaletteItem,
+        keyboard: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme();
@@ -624,6 +625,7 @@ impl Palette {
             .role(Role::Button)
             .aria_label(label.clone())
             .aria_selected(active)
+            .relative()
             .flex_none()
             .w_full()
             .h(views::ROW_H)
@@ -634,6 +636,18 @@ impl Palette {
             .gap(px(8.))
             .cursor_pointer()
             .when(active, |d| d.bg(theme.list_active))
+            .when(active && keyboard, |d| {
+                d.child(
+                    div()
+                        .id("palette-cursor")
+                        .test_support()
+                        .absolute()
+                        .left(px(5.))
+                        .size(px(4.))
+                        .rounded_full()
+                        .bg(primary),
+                )
+            })
             .when(!active, |d| d.hover(move |s| s.bg(hover_bg)))
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.activate_action(action.clone(), window, cx);
@@ -670,7 +684,7 @@ impl Drop for Palette {
 }
 
 impl Render for Palette {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.layers
             .push(PRIORITY_PALETTE, self.dialog_focus.clone());
 
@@ -697,6 +711,7 @@ impl Render for Palette {
         ];
         let mut children: Vec<AnyElement> = Vec::new();
         let mut cursor = 0usize;
+        let keyboard = window.last_input_was_keyboard();
 
         for (sec_id, sec_title, count) in sections {
             if count == 0 {
@@ -718,7 +733,7 @@ impl Render for Palette {
             );
 
             for ix in cursor..cursor + count {
-                children.push(self.render_row(ix, &self.items[ix], cx));
+                children.push(self.render_row(ix, &self.items[ix], keyboard, cx));
             }
 
             cursor += count;
@@ -783,7 +798,7 @@ impl Render for Palette {
                 div()
                     .flex_none()
                     .px(px(12.))
-                    .py(px(10.))
+                    .h(views::BAR_H)
                     .border_b_1()
                     .border_color(border)
                     .flex()
@@ -799,7 +814,6 @@ impl Render for Palette {
                             Input::new(&self.query_input)
                                 .id("palette-input")
                                 .aria_label("Jump to conversation, contact, or action")
-                                .small()
                                 .w_full(),
                         ),
                     ),
@@ -847,10 +861,18 @@ impl Render for Palette {
                     .text_size(views::TEXT_CAPTION)
                     .text_color(muted)
                     .flex()
-                    .gap(px(16.))
-                    .child(views::text("↑↓ navigate"))
-                    .child(views::text("↵ select"))
-                    .child(views::text("Esc close")),
+                    .flex_wrap()
+                    .gap(px(12.))
+                    .children([("↑↓", "navigate"), ("↵", "select"), ("Esc", "close")].map(
+                        |(key, action)| {
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .child(views::kbd_badge(key, cx))
+                                .child(views::text(action))
+                        },
+                    )),
             );
 
         deferred(

@@ -874,27 +874,7 @@ impl Render for Contacts {
                     .gap(px(12.))
                     .border_b_1()
                     .border_color(border)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .text_size(views::TEXT_TITLE)
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .truncate()
-                                    .child(views::text("Contacts")),
-                            )
-                            .child(
-                                div()
-                                    .text_size(views::TEXT_CAPTION)
-                                    .text_color(muted)
-                                    .truncate()
-                                    .child(views::text(detail)),
-                            ),
-                    )
+                    .child(views::pane_heading("Contacts", Some(detail), muted))
                     .when_some(capacity_badge, |d, (label, color)| {
                         let pill = format::pill_colors(color, bg);
 
