@@ -384,7 +384,7 @@ impl Render for Settings {
         let theme = cx.theme();
         let sidebar_bg = theme.sidebar;
         let border = theme.border;
-        let warning = theme.warning;
+        let muted = theme.muted_foreground;
         let danger = theme.danger;
         let ui_close = self.ui.clone();
         let page_content: AnyElement = match tab {
@@ -413,131 +413,143 @@ impl Render for Settings {
             .min_w_0()
             .min_h_0()
             .flex()
-            .when(compact, |d| d.flex_col())
+            .flex_col()
+            .bg(theme.background)
             .child(
                 div()
-                    .id("settings-nav")
-                    .test_support()
-                    .flex_none()
-                    .flex()
-                    .when(!compact, |d| d.w(px(NAV_WIDTH)).flex_col().border_r_1())
-                    .when(compact, |d| d.border_b_1())
-                    .gap(px(2.))
-                    .p(px(8.))
-                    .bg(sidebar_bg)
-                    .border_color(border)
-                    .children(TABS.into_iter().map(|t| {
-                        let label = tab_label(t);
-                        let ui_tab = self.ui.clone();
-
-                        views::nav_button(
-                            views::keyed_id("settings-tab", label),
-                            label,
-                            views::extra_icon(tab_icon(t)),
-                            t == tab,
-                            cx,
-                        )
-                        .when(compact, |b| b.flex_1().min_w_0().px(px(4.)))
-                        .on_click(move |_, _, cx| {
-                            ui_tab.update(cx, |ui, cx| {
-                                ui.view = View::Settings(t);
-                                cx.notify();
-                            });
-                        })
-                    })),
-            )
-            .child(
-                div()
-                    .id("settings-body")
-                    .test_support()
                     .flex_1()
-                    .min_w_0()
                     .min_h_0()
                     .flex()
-                    .flex_col()
+                    .when(compact, |d| d.flex_col())
                     .child(
                         div()
-                            .id("settings-page")
-                            .test_support()
-                            .flex_1()
-                            .min_h_0()
-                            .overflow_y_scroll()
-                            .track_scroll(&self.scroll)
-                            .child(
-                                div()
-                                    .w_full()
-                                    .max_w(px(PAGE_MAX_WIDTH))
-                                    .mx_auto()
-                                    .p(views::GUTTER)
-                                    .flex()
-                                    .flex_col()
-                                    .child(
-                                        div()
-                                            .mb(px(8.))
-                                            .text_size(views::TEXT_TITLE)
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .child(views::text(tab_label(tab))),
-                                    )
-                                    .child(page_content),
-                            )
-                            .vertical_scrollbar(&self.scroll),
-                    )
-                    .child(
-                        div()
-                            .id("settings-foot")
+                            .id("settings-nav")
                             .test_support()
                             .flex_none()
                             .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .px(views::GUTTER)
-                            .py(px(8.))
-                            .border_t_1()
+                            .when(!compact, |d| d.w(px(NAV_WIDTH)).flex_col().border_r_1())
+                            .when(compact, |d| d.flex_wrap().border_b_1())
+                            .gap(px(2.))
+                            .p(px(8.))
+                            .bg(sidebar_bg)
                             .border_color(border)
-                            .when(ui_test, |d| {
-                                d.child(
-                                    div()
-                                        .id("settings-ui-test")
-                                        .test_support()
-                                        .text_size(views::TEXT_CAPTION)
-                                        .text_color(warning)
-                                        .child(views::text("UI test mode")),
+                            .children(TABS.into_iter().map(|t| {
+                                let label = tab_label(t);
+                                let ui_tab = self.ui.clone();
+
+                                views::nav_button(
+                                    views::keyed_id("settings-tab", label),
+                                    label,
+                                    views::extra_icon(tab_icon(t)),
+                                    t == tab,
+                                    cx,
                                 )
-                            })
-                            .when_some(self.error.clone(), |d, err| {
-                                d.child(
-                                    div()
-                                        .id("settings-error")
-                                        .test_support()
-                                        .text_size(views::TEXT_CAPTION)
-                                        .text_color(danger)
-                                        .child(views::text(err)),
-                                )
-                            })
-                            .child(div().flex_1())
-                            .child(views::labelled(
-                                Button::new("settings-close")
-                                    .secondary()
-                                    .small()
-                                    .h(views::CONTROL_H)
-                                    .label("Close")
-                                    .on_click(move |_, _, cx| {
-                                        ui_close.update(cx, |ui, cx| ui.close_settings(cx));
-                                    }),
-                                "Close",
-                            ))
-                            .child(views::labelled(
-                                Button::new("settings-save")
-                                    .primary()
-                                    .small()
-                                    .h(views::CONTROL_H)
-                                    .label("Save")
-                                    .disabled(!dirty)
-                                    .when(!dirty, |b| b.tooltip("No changes to save"))
-                                    .on_click(cx.listener(|this, _, _, cx| this.save(cx))),
-                                "Save",
-                            )),
+                                .when(compact, |b| b.w_auto().flex_grow(1.))
+                                .on_click(move |_, _, cx| {
+                                    ui_tab.update(cx, |ui, cx| {
+                                        ui.view = View::Settings(t);
+                                        cx.notify();
+                                    });
+                                })
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("settings-body")
+                            .test_support()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .id("settings-page")
+                                    .test_support()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .overflow_y_scroll()
+                                    .track_scroll(&self.scroll)
+                                    .p(views::GUTTER)
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .max_w(px(PAGE_MAX_WIDTH))
+                                            .flex()
+                                            .flex_col()
+                                            .child(
+                                                div()
+                                                    .id("settings-heading")
+                                                    .test_support()
+                                                    .mb(px(8.))
+                                                    .line_height(px(20.))
+                                                    .text_size(views::TEXT_TITLE)
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .child(views::text(tab_label(tab))),
+                                            )
+                                            .child(page_content),
+                                    )
+                                    .vertical_scrollbar(&self.scroll),
+                            ),
                     ),
+            )
+            .when_some(self.error.clone(), |d, err| {
+                d.child(
+                    div()
+                        .id("settings-error")
+                        .test_support()
+                        .flex_none()
+                        .px(views::GUTTER)
+                        .py(px(8.))
+                        .text_size(views::TEXT_CAPTION)
+                        .text_color(danger)
+                        .child(views::text(err)),
+                )
+            })
+            .child(
+                div()
+                    .id("settings-foot")
+                    .test_support()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .px(views::GUTTER)
+                    .py(px(8.))
+                    .border_t_1()
+                    .border_color(border)
+                    .when(ui_test, |d| {
+                        d.child(
+                            div()
+                                .id("settings-ui-test")
+                                .test_support()
+                                .text_size(views::TEXT_CAPTION)
+                                .text_color(muted)
+                                .child(views::text("UI test mode")),
+                        )
+                    })
+                    .child(div().flex_1())
+                    .child(views::labelled(
+                        Button::new("settings-close")
+                            .small()
+                            .h(views::CONTROL_H)
+                            .label("Close")
+                            .on_click(move |_, _, cx| {
+                                ui_close.update(cx, |ui, cx| ui.close_settings(cx));
+                            }),
+                        "Close",
+                    ))
+                    .child(views::labelled(
+                        Button::new("settings-save")
+                            .primary()
+                            .small()
+                            .h(views::CONTROL_H)
+                            .label("Save")
+                            .disabled(!dirty)
+                            .when(!dirty, |b| b.tooltip("No changes to save"))
+                            .on_click(cx.listener(|this, _, _, cx| this.save(cx))),
+                        "Save",
+                    )),
             )
     }
 }

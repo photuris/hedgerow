@@ -10,7 +10,7 @@ use gpui_kit::{
     Styled as _, Subscription, TestSupportExt as _, UniformListScrollHandle, Window,
     assets::IconName as AssetIconName,
     component::{
-        ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, Theme as KitTheme,
+        ActiveTheme as _, Disableable as _, Sizable as _, Theme as KitTheme,
         button::{Button, ButtonVariants as _},
         input::{Input, InputState, Textarea, TextareaState},
         scroll::ScrollableElement as _,
@@ -950,7 +950,6 @@ impl Render for Contacts {
                                                 .small()
                                                 .h(px(24.))
                                                 .rounded(px(6.))
-                                                .selected(active)
                                                 .toggled(active)
                                                 .when(active, |b| b.bg(list_active))
                                                 .accessibility_label(label)

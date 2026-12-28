@@ -15,8 +15,7 @@ use gpui_kit::{
     assets::IconName as AssetIconName,
     base::ResizeHandleState,
     component::{
-        ActiveTheme as _, IconName, Sizable as _,
-        button::{Button, ButtonVariants as _},
+        ActiveTheme as _, Sizable as _,
         resizable::{ResizableState, h_resizable, resizable_panel},
     },
     div,
@@ -46,7 +45,7 @@ use crate::views::{
     palette::Palette,
     search::Search,
     settings::Settings,
-    sidebar::Sidebar,
+    sidebar::{Sidebar, sidebar_toggle},
     toast::StatusTone,
 };
 
@@ -2122,8 +2121,6 @@ impl Render for Shell {
         let muted = theme.muted_foreground;
         let border = theme.border;
         let sidebar_bg = theme.sidebar;
-        let show_sidebar_title = format!("Show sidebar ({})", format::chord("B"));
-        let ui_expand = self.ui.clone();
         let ui_resize = self.ui.clone();
         let shell_entity = cx.entity().clone();
         let main_content = match &view {
@@ -2228,17 +2225,7 @@ impl Render for Shell {
                         .items_center()
                         .border_b_1()
                         .border_color(border)
-                        .child(
-                            Button::new("show-sidebar")
-                                .ghost()
-                                .size(views::CONTROL_H)
-                                .icon(IconName::PanelLeftOpen)
-                                .accessibility_label(show_sidebar_title.clone())
-                                .tooltip(show_sidebar_title)
-                                .on_click(move |_, _, cx| {
-                                    ui_expand.update(cx, |ui, cx| ui.toggle_sidebar(cx));
-                                }),
-                        ),
+                        .child(sidebar_toggle(&self.ui, cx)),
                 )
             })
             .child(main_content);

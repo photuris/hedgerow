@@ -19,7 +19,7 @@ use gpui_kit::{
     IntoElement, ParentElement as _, Pixels, SharedString, Styled as _, TestSupportExt as _,
     assets::IconName as AssetIconName,
     component::{
-        ActiveTheme as _, Icon, Selectable as _, Sizable as _, Theme as KitTheme,
+        ActiveTheme as _, Icon, Sizable as _, Theme as KitTheme,
         button::{Button, ButtonVariants as _},
     },
     div,
@@ -280,11 +280,10 @@ pub fn nav_button(
 ) -> Button {
     let label: SharedString = label.into();
     let theme = cx.theme();
-    let accent = crate::theme::ensure_contrast(theme.primary, theme.list_active, 4.5);
-    let icon_color = if active {
-        accent
+    let ink = if active {
+        crate::theme::ensure_contrast(theme.foreground, theme.list_active, 4.5)
     } else {
-        theme.muted_foreground
+        theme.foreground
     };
 
     Button::new(id)
@@ -292,13 +291,9 @@ pub fn nav_button(
         .w_full()
         .h(ROW_H)
         .px(px(8.))
-        .text_size(TEXT_BODY)
-        .font_weight(FontWeight::MEDIUM)
-        .rounded(RADIUS_CONTROL)
-        .icon(icon.text_color(icon_color))
-        .selected(active)
+        .rounded(px(6.))
         .toggled(active)
-        .when(active, |b| b.bg(theme.list_active).text_color(accent))
+        .when(active, |b| b.bg(theme.list_active))
         .accessibility_label(label.clone())
         .child(
             div()
@@ -307,6 +302,11 @@ pub fn nav_button(
                 .overflow_hidden()
                 .flex()
                 .items_center()
+                .gap(px(8.))
+                .text_size(px(13.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(ink)
+                .child(icon.size(px(16.)).text_color(theme.muted_foreground))
                 .child(text(label)),
         )
 }
@@ -555,6 +555,7 @@ mod tests {
                 };
 
                 assert_eq!(left("Connection"), left("Device"));
+                assert_eq!(left("Connection") - active.bounds().left(), px(32.));
             })
             .expect("inspect nav button probe window");
         }

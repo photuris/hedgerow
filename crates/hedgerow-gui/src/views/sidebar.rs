@@ -31,6 +31,27 @@ use crate::views::{
     layers::{LayerStack, PRIORITY_ROW_MENU},
 };
 
+pub(crate) fn sidebar_toggle(ui: &Entity<Ui>, cx: &App) -> Button {
+    let (id, icon, label) = if ui.read(cx).sidebar_open {
+        ("hide-sidebar", IconName::PanelLeftClose, "Hide sidebar")
+    } else {
+        ("show-sidebar", IconName::PanelLeftOpen, "Show sidebar")
+    };
+    let tip = format!("{label} ({})", format::chord("B"));
+    let ui = ui.clone();
+
+    Button::new(id)
+        .ghost()
+        .size(views::CONTROL_H)
+        .px_0()
+        .child(Icon::new(icon).size(px(16.)))
+        .accessibility_label(tip.clone())
+        .tooltip(tip)
+        .on_click(move |_, _, cx| {
+            ui.update(cx, |ui, cx| ui.toggle_sidebar(cx));
+        })
+}
+
 /// Battery icon tier mapped from a 0..=100 charge percentage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BatteryIconTier {
@@ -209,10 +230,8 @@ impl Sidebar {
 
     /// Renders the top row: collapse button, message search box, and palette trigger.
     fn render_head(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let hide_title = format!("Hide sidebar ({})", format::chord("B"));
         let search_tip = format!("Search messages ({})", format::chord("F"));
         let palette_tip = format!("Quick switcher ({})", format::chord("K"));
-        let ui_toggle = self.ui.clone();
         let ui_clear = self.ui.clone();
         let ui_palette = self.ui.clone();
         let has_search = !self.last_search.is_empty();
@@ -227,17 +246,7 @@ impl Sidebar {
             .gap(px(4.))
             .flex()
             .items_center()
-            .child(
-                Button::new("hide-sidebar")
-                    .ghost()
-                    .size(views::CONTROL_H)
-                    .icon(IconName::PanelLeftClose)
-                    .accessibility_label(hide_title.clone())
-                    .tooltip(hide_title)
-                    .on_click(move |_, _, cx| {
-                        ui_toggle.update(cx, |ui, cx| ui.toggle_sidebar(cx));
-                    }),
-            )
+            .child(sidebar_toggle(&self.ui, cx))
             .child(
                 div()
                     .id("search-wrap")
@@ -700,6 +709,7 @@ impl Sidebar {
             .py(px(4.))
             .flex()
             .flex_col()
+            .gap(px(2.))
             .when(has_node, |d| {
                 d.child(
                     div()

@@ -391,18 +391,54 @@ fn settings_controls_fit_when_the_window_narrows_and_widens(cx: &mut TestAppCont
 
     let f = setup("settings:connection", cx);
 
-    for width in [375., 640., 1200.] {
+    for width in [375., 640., 807., 808., 1200.] {
         cx.simulate_window_resize(f.window, size(px(width), px(800.)));
         settle(cx, f.window);
         cx.update_window(f.window, |_, window, _| {
             let body = window.find("settings-body").bounds();
             let nav = window.find("settings-nav").bounds();
+            let heading = window.find("settings-heading").bounds();
 
-            if width < 1200. {
+            assert_eq!(heading.left() - body.left(), px(16.));
+            assert_eq!(heading.top() - body.top(), px(16.));
+            assert_eq!(
+                heading.size.width,
+                (body.size.width - px(32.)).min(px(760.))
+            );
+            assert_eq!(window.find("settings-foot").bounds().left(), nav.left());
+
+            if width < 808. {
                 assert!(nav.bottom() <= body.top());
             } else {
                 assert!(nav.right() <= body.left());
+                assert_eq!(nav.size.width, px(180.));
             }
+
+            let texts = gpui_kit::base::test_support::texts(window);
+            for label in ["Connection", "Device", "Channels"] {
+                let id = crate::views::keyed_id("settings-tab", label);
+                let tab = window.find(id.clone());
+                let text = texts
+                    .iter()
+                    .find(|t| t.path().contains(&id))
+                    .unwrap()
+                    .bounds();
+
+                assert_eq!(text.left() - tab.bounds().left(), px(32.));
+                assert!(text.right() <= tab.bounds().right() - px(8.));
+                assert_eq!(tab.checked(), Some(label == "Connection"));
+                assert_eq!(tab.bounds().size.height, px(32.));
+                assert!(tab.bounds().left() >= nav.left() + px(8.));
+                assert!(tab.bounds().right() <= nav.right() - px(8.));
+            }
+
+            let close = window.find("settings-close").bounds();
+            let save = window.find("settings-save").bounds();
+
+            assert_eq!(close.size.height, px(28.));
+            assert_eq!(save.size.height, px(28.));
+            assert_eq!(save.left() - close.right(), px(8.));
+            assert_eq!(body.right() - save.right(), px(16.));
 
             for id in ["ble-device", "ble-scan", "settings-save"] {
                 let bounds = window.find(id).bounds();
@@ -414,6 +450,38 @@ fn settings_controls_fit_when_the_window_narrows_and_widens(cx: &mut TestAppCont
             }
         })
         .unwrap();
+    }
+}
+
+#[gpui_kit::test]
+fn settings_toggle_stays_under_the_pointer_after_clicks_and_resizes(cx: &mut TestAppContext) {
+    use gpui_kit::{point, px, size};
+
+    let f = setup("settings:connection", cx);
+
+    for width in [1200., 375., 1440.] {
+        cx.simulate_window_resize(f.window, size(px(width), px(800.)));
+        settle(cx, f.window);
+        for _ in 0..2 {
+            let id = if cx.update(|cx| f.ui.read(cx).sidebar_open) {
+                "hide-sidebar"
+            } else {
+                "show-sidebar"
+            };
+            cx.update_window(f.window, |_, window, _| {
+                let toggle = window.find(id).bounds();
+
+                assert_eq!(toggle.center(), point(px(29.), px(29.)));
+                assert_eq!(toggle.size, size(px(28.), px(28.)));
+            })
+            .unwrap();
+            raw_click(cx, f.window, id);
+            settle(cx, f.window);
+            assert_eq!(
+                cx.update(|cx| f.ui.read(cx).sidebar_open),
+                id == "show-sidebar"
+            );
+        }
     }
 }
 
