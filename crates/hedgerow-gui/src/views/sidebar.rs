@@ -229,7 +229,7 @@ impl Sidebar {
     }
 
     /// Renders the top row: collapse button, message search box, and palette trigger.
-    fn render_head(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_head(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let search_tip = format!("Search messages ({})", format::chord("F"));
         let palette_tip = format!("Quick switcher ({})", format::chord("K"));
         let ui_clear = self.ui.clone();
@@ -242,7 +242,7 @@ impl Sidebar {
             .flex_none()
             .h(views::BAR_H)
             .pl(views::TOGGLE_INSET)
-            .pt(views::TOGGLE_INSET - views::SHEET_INSET)
+            .pt(views::toggle_padding(window))
             .pr(px(8.))
             .gap(px(4.))
             .flex()
@@ -1125,8 +1125,8 @@ impl Render for Sidebar {
             .min_h_0()
             .flex()
             .flex_col()
-            .pt(views::SHEET_INSET)
-            .child(self.render_head(cx))
+            .pt(views::sheet_inset(window))
+            .child(self.render_head(window, cx))
             .child(self.render_conn_chip(cx))
             .child(self.render_threads(cx))
             .child(self.render_footer(cx))

@@ -459,7 +459,8 @@ fn settings_toggle_stays_under_the_pointer_after_clicks_and_resizes(cx: &mut Tes
 
     let f = setup("settings:connection", cx);
 
-    for width in [1200., 375., 1440.] {
+    for (width, scale) in [(1200., 2.), (375., 1.5), (1440., 1.5)] {
+        cx.simulate_window_scale_factor_change(f.window, scale);
         cx.simulate_window_resize(f.window, size(px(width), px(800.)));
         settle(cx, f.window);
         for _ in 0..2 {

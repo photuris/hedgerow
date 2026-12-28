@@ -17,6 +17,7 @@ pub mod toast;
 use gpui_kit::{
     AnyElement, App, AssetSource as _, ElementId, FontWeight, Hsla, InteractiveElement as _,
     IntoElement, ParentElement as _, Pixels, SharedString, Styled as _, TestSupportExt as _,
+    Window,
     assets::IconName as AssetIconName,
     component::{
         ActiveTheme as _, Icon, Sizable as _, Theme as KitTheme,
@@ -98,9 +99,6 @@ pub const BAR_H: Pixels = px(44.);
 /// Clear space between the content sheet and the window edge.
 pub const TRAY_GAP: Pixels = px(6.);
 
-/// Tray gap plus the sheet's hairline border.
-pub const SHEET_INSET: Pixels = px(7.);
-
 /// Distance from the window's top and left edges to the sidebar toggle.
 pub const TOGGLE_INSET: Pixels = px(12.);
 
@@ -115,6 +113,15 @@ pub const RADIUS_SHEET: Pixels = px(10.);
 
 /// Corner radius for bubbles, floating cards, and dialogs.
 pub const RADIUS_CARD: Pixels = px(12.);
+
+// GPUI rounds the tray and border separately at fractional display scales.
+pub fn sheet_inset(window: &Window) -> Pixels {
+    window.pixel_snap(TRAY_GAP) + window.pixel_snap(px(1.))
+}
+
+pub fn toggle_padding(window: &Window) -> Pixels {
+    window.pixel_snap(TOGGLE_INSET) - sheet_inset(window)
+}
 
 /// Loads a Lucide icon embedded in [`ExtraIcons`] that is outside the default
 /// component icon bundle.

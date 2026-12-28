@@ -471,7 +471,14 @@ fn has_menu_button(cx: &mut TestAppContext, f: &Fixture, label: &str) -> bool {
 fn sheet_and_controls_align_across_sidebar_collapse(cx: &mut TestAppContext) {
     let f = setup("thread:channel:0", cx);
 
-    for width in [1440., 360., 620., 375., 1200.] {
+    for (width, scale) in [
+        (1440., 1.5),
+        (360., 1.5),
+        (620., 2.),
+        (375., 2.),
+        (1200., 2.),
+    ] {
+        cx.simulate_window_scale_factor_change(f.window, scale);
         cx.simulate_window_resize(f.window, gpui_kit::size(px(width), px(800.)));
         settle(cx, f.window);
         cx.update_window(f.window, |_, window, _| {
