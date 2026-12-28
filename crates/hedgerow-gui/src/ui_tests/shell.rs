@@ -2169,16 +2169,15 @@ mod palette_and_perf_shell {
         assert!(
             cx.update_window(f.window, |_, window, _| {
                 window.try_find("palette").is_some()
-                    && window.try_find("palette-active-rail").is_some()
+                    && window.find(("palette-row", 0usize)).selected() == Some(true)
                     && window.find("palette-input").focused() == Some(true)
             })
             .unwrap(),
-            "Ctrl+K must open palette, render active rail, and focus palette-input"
+            "Ctrl+K must open palette, select the first row, and focus palette-input"
         );
-        assert!(
-            texts_in(cx, f.window, "palette-footer")
-                .iter()
-                .any(|t| t == "↑↓ navigate · ↵ select · Esc close")
+        assert_eq!(
+            texts_in(cx, f.window, "palette-footer"),
+            ["↑↓ navigate", "↵ select", "Esc close"]
         );
 
         press_key(cx, &f, "escape");
@@ -2994,17 +2993,13 @@ mod palette_and_perf_shell {
             let list = window.find("palette-list").bounds();
             let last = window.find(("palette-row", len - 1));
             let last_bounds = last.bounds();
-            let rail = window.find("palette-active-rail").bounds();
+            assert_eq!(last.selected(), Some(true));
 
             assert!(last.visible(), "wrapped last row must be visible: {last:?}");
             assert_eq!(last_bounds.size.height, crate::views::ROW_H);
             assert!(
                 last_bounds.top() >= list.top() && last_bounds.bottom() <= list.bottom(),
                 "wrapped last row ({last_bounds:?}) must sit inside palette list ({list:?})"
-            );
-            assert!(
-                rail.top() >= list.top() && rail.bottom() <= list.bottom(),
-                "active rail ({rail:?}) must sit inside palette list ({list:?})"
             );
         })
         .unwrap();

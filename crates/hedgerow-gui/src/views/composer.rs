@@ -4,7 +4,6 @@ use gpui_kit::{
     App, AppContext as _, Context, Entity, EntityInputHandler as _, FontWeight,
     InteractiveElement as _, IntoElement, ParentElement as _, Render, Styled as _, Subscription,
     TestSupportExt as _, Window,
-    assets::IconName as AssetIconName,
     component::{
         ActiveTheme as _, Disableable as _, Sizable as _,
         button::{Button, ButtonVariants as _},
@@ -414,14 +413,14 @@ impl Render for Composer {
             .border_t_1()
             .border_color(border)
             .px(views::GUTTER)
-            .py(px(10.))
+            .py(px(12.))
             .child(
                 div()
                     .bg(secondary)
                     .border_1()
                     .border_color(border)
                     .rounded(views::RADIUS_CARD)
-                    .px(px(10.))
+                    .px(px(12.))
                     .py(px(8.))
                     .flex()
                     .flex_col()
@@ -452,7 +451,7 @@ impl Render for Composer {
                                 Button::new("composer-send")
                                     .primary()
                                     .small()
-                                    .icon(views::extra_icon(AssetIconName::Send))
+                                    .h(views::CONTROL_H)
                                     .label("Send")
                                     .disabled(!can_send)
                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -493,8 +492,9 @@ impl Render for Composer {
                                     .text_color(muted)
                                     .child(views::kbd_badge("Enter", cx))
                                     .child(views::text("send"))
-                                    .child(views::text("·"))
-                                    .child(views::kbd_badge("Shift+Enter", cx))
+                                    .child(
+                                        div().ml(px(8.)).child(views::kbd_badge("Shift+Enter", cx)),
+                                    )
                                     .child(views::text("newline")),
                             )
                             .child(

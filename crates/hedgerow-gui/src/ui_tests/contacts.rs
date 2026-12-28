@@ -74,6 +74,45 @@ fn click_snapshot(cx: &mut TestAppContext, f: &Fixture, snap: &ElementSnapshot) 
 }
 
 #[gpui_kit::test]
+fn key_header_lines_up_with_contact_and_channel_keys(cx: &mut TestAppContext) {
+    for (view, header) in [
+        ("contacts", "contacts-table-head"),
+        ("settings:channels", "channels-table-head"),
+    ] {
+        let f = setup(view, cx);
+        let (row, key) = if view == "contacts" {
+            let state = f.fake.state();
+            let contact = &state.contacts[0];
+
+            (
+                views::keyed_id("contact-row", contact.public_key.clone()),
+                contact.prefix(),
+            )
+        } else {
+            (
+                ElementId::from(("channel-row", 0usize)),
+                "••••••••".to_owned(),
+            )
+        };
+
+        cx.update_window(f.window, |_, window, _| {
+            let texts = gpui_kit::base::test_support::texts(window);
+            let left = |id: ElementId, label: &str| {
+                texts
+                    .iter()
+                    .find(|t| t.path().contains(&id) && t.text() == label)
+                    .expect("table text")
+                    .bounds()
+                    .left()
+            };
+
+            assert_eq!(left(header.into(), "Key"), left(row, &key), "{view}");
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
 fn pending_contact_remove_does_not_cross_connections(cx: &mut TestAppContext) {
     let f = setup("contacts", cx);
     let first_key = f.fake.state().contacts[0].public_key.clone();

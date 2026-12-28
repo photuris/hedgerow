@@ -43,9 +43,6 @@ const ADVERT_LOCATIONS: [(u8, &str); 3] =
 /// The reminder shown when a change affects how radios hear each other.
 const RADIO_WARNING: &str = "Radios only hear each other with identical frequency, bandwidth, spreading factor, and coding rate.";
 
-/// Width of labels in the read-only device facts block, in pixels.
-const FACT_LABEL_WIDTH: f32 = 110.;
-
 /// Formats a value in thousandths without trailing zeros: 910525 becomes
 /// `910.525` (MHz), 62500 becomes `62.5` (kHz), 915000 becomes `915`.
 fn freq_to_mhz(freq: u32) -> String {
@@ -278,7 +275,7 @@ fn location_options() -> Vec<SelectOption<u8>> {
 fn fact_row(
     label: &str,
     value: String,
-    tabular: bool,
+    is_key: bool,
     extra: Option<AnyElement>,
     cx: &App,
 ) -> impl IntoElement {
@@ -289,18 +286,21 @@ fn fact_row(
     div()
         .flex()
         .items_baseline()
-        .gap(px(10.))
+        .gap(px(8.))
         .child(
             div()
                 .flex_none()
-                .w(px(FACT_LABEL_WIDTH))
+                .w(px(super::LABEL_WIDTH))
+                .max_w(gpui_kit::relative(0.4))
                 .text_color(muted)
                 .child(views::text(label)),
         )
         .child(
             div()
                 .min_w_0()
-                .when(tabular, |d| d.font_family(mono))
+                .when(is_key, |d| {
+                    d.font_family(mono).text_size(views::TEXT_CAPTION)
+                })
                 .child(views::text(value)),
         )
         .when_some(extra, |d, el| d.child(el))
@@ -309,8 +309,8 @@ fn fact_row(
 /// Calm unhighlighted section eyebrow inside the Device tab.
 fn section_heading(title: &str, cx: &App) -> impl IntoElement {
     div()
-        .mt(px(18.))
-        .mb(px(6.))
+        .mt(px(16.))
+        .mb(px(8.))
         .child(views::eyebrow(title, cx))
 }
 
@@ -1223,7 +1223,7 @@ impl Render for DeviceView {
         let can_revert = dirty;
 
         let battery = info.battery_mv.map_or("Unknown".to_string(), |mv| {
-            format!("{mv} mV · {}%", format::battery_percent(mv))
+            format!("{mv} mV ({}%)", format::battery_percent(mv))
         });
         let max_contacts = match info.max_contacts {
             Some(MAX_CONTACTS_SATURATED) => "≥255".to_string(),
@@ -1357,8 +1357,8 @@ impl Render for DeviceView {
                     .flex()
                     .flex_col()
                     .gap(px(2.))
-                    .px(px(10.))
-                    .py(px(6.))
+                    .px(px(12.))
+                    .py(px(8.))
                     .rounded(views::RADIUS_CONTROL)
                     .bg(secondary)
                     .child(fact_row("Name", info.name.clone(), false, None, cx))
@@ -1371,11 +1371,11 @@ impl Render for DeviceView {
                         Some(copy_button),
                         cx,
                     ))
-                    .child(fact_row("Battery", battery, true, None, cx))
+                    .child(fact_row("Battery", battery, false, None, cx))
                     .child(fact_row(
                         "Max contacts",
                         max_contacts,
-                        true,
+                        false,
                         contacts_capacity,
                         cx,
                     ))
@@ -1383,7 +1383,7 @@ impl Render for DeviceView {
                         "Max channels",
                         info.max_channels
                             .map_or("Unknown".to_string(), |n| n.to_string()),
-                        true,
+                        false,
                         None,
                         cx,
                     )),
@@ -1511,6 +1511,7 @@ impl Render for DeviceView {
                         Button::new("dev-apply")
                             .primary()
                             .small()
+                            .h(views::CONTROL_H)
                             .label("Apply")
                             .disabled(!can_apply)
                             .when_some(title, |b, tip| b.tooltip(tip))
@@ -1523,6 +1524,7 @@ impl Render for DeviceView {
                         Button::new("dev-revert")
                             .secondary()
                             .small()
+                            .h(views::CONTROL_H)
                             .label("Revert")
                             .disabled(!can_revert)
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -1550,6 +1552,7 @@ impl Render for DeviceView {
                         Button::new("dev-send-advert")
                             .secondary()
                             .small()
+                            .h(views::CONTROL_H)
                             .label("Send advert")
                             .disabled(!connected)
                             .when_some(title, |b, tip| b.tooltip(tip))
@@ -1560,6 +1563,7 @@ impl Render for DeviceView {
                         Button::new("dev-send-flood-advert")
                             .secondary()
                             .small()
+                            .h(views::CONTROL_H)
                             .label("Send flood advert")
                             .disabled(!connected)
                             .when_some(title, |b, tip| b.tooltip(tip))
@@ -1570,6 +1574,7 @@ impl Render for DeviceView {
                         Button::new("dev-sync-clock")
                             .secondary()
                             .small()
+                            .h(views::CONTROL_H)
                             .label("Sync clock")
                             .disabled(!connected)
                             .when_some(title, |b, tip| b.tooltip(tip))
@@ -1580,6 +1585,7 @@ impl Render for DeviceView {
                         Button::new("dev-refresh")
                             .secondary()
                             .small()
+                            .h(views::CONTROL_H)
                             .label("Refresh")
                             .disabled(!connected)
                             .when_some(title, |b, tip| b.tooltip(tip))

@@ -15,9 +15,8 @@ pub mod text;
 pub mod toast;
 
 use gpui_kit::{
-    App, AssetSource as _, ClickEvent, Div, ElementId, FontWeight, Hsla, InteractiveElement as _,
-    IntoElement, ParentElement as _, Pixels, SharedString, StyleRefinement, Styled,
-    TestSupportExt as _, Window,
+    AnyElement, App, AssetSource as _, ElementId, FontWeight, Hsla, IntoElement,
+    ParentElement as _, Pixels, SharedString, Styled as _,
     assets::IconName as AssetIconName,
     component::{
         ActiveTheme as _, Icon, Selectable as _, Sizable as _, Theme as KitTheme,
@@ -27,6 +26,8 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     px,
 };
+
+use hedgerow_core::model::ThreadId;
 
 pub use self::text::{labelled, text};
 
@@ -152,6 +153,32 @@ pub fn eyebrow(label: impl Into<SharedString>, cx: &App) -> impl IntoElement {
         .child(text(upper))
 }
 
+pub fn thread_icon(thread: &ThreadId, title: &str, surface: Hsla, cx: &App) -> AnyElement {
+    let icon = match thread {
+        ThreadId::Channel(0) => AssetIconName::Radio,
+        ThreadId::Channel(_) if title.starts_with('#') => AssetIconName::Hash,
+        ThreadId::Channel(_) => AssetIconName::Lock,
+        ThreadId::Contact(_) => return monogram_avatar(title, 24., surface, cx).into_any_element(),
+    };
+
+    channel_icon(icon, title, surface, cx)
+}
+
+pub fn channel_icon(icon: AssetIconName, title: &str, surface: Hsla, cx: &App) -> AnyElement {
+    let colors = crate::format::pill_colors(categorical_color(title, cx.theme()), surface);
+
+    div()
+        .flex_none()
+        .size(px(24.))
+        .rounded(px(6.))
+        .bg(colors.bg)
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(extra_icon(icon).with_size(px(14.)).text_color(colors.fg))
+        .into_any_element()
+}
+
 /// Decorative circular monogram badge tinted from [`categorical_color`] and
 /// rendered as plain text (excluded from `test_support::texts()`).
 #[allow(dead_code, reason = "shared avatar primitive for pane views")]
@@ -202,102 +229,35 @@ pub fn keyed_id(prefix: &'static str, key: impl Into<SharedString>) -> ElementId
     ElementId::from((ElementId::from(prefix), key.into()))
 }
 
-/// A left-aligned sidebar or settings navigation button whose active state is
-/// exposed through accessibility `selected`, marked by a 3 px inset left accent
-/// rail positioned against the outer button bounds, and whose label is drawn
-/// through [`text`].
-pub struct NavButton {
-    id: ElementId,
-    button: Button,
-    active: bool,
-    rail_color: Hsla,
-}
-
-impl NavButton {
-    pub fn icon(mut self, icon: impl Into<Icon>) -> Self {
-        self.button = self.button.icon(icon.into());
-        self
-    }
-
-    pub fn tooltip(mut self, tooltip: impl Into<SharedString>) -> Self {
-        self.button = self.button.tooltip(tooltip);
-        self
-    }
-
-    pub fn on_click(
-        mut self,
-        handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-    ) -> Self {
-        self.button = self.button.on_click(handler);
-        self
-    }
-}
-
-impl Styled for NavButton {
-    fn style(&mut self) -> &mut StyleRefinement {
-        self.button.style()
-    }
-}
-
-impl IntoElement for NavButton {
-    type Element = Div;
-
-    fn into_element(self) -> Self::Element {
-        let rail_id = ElementId::from((self.id, SharedString::from("rail")));
-
-        div()
-            .relative()
-            .w_full()
-            .child(self.button)
-            .when(self.active, |d| {
-                d.child(
-                    div()
-                        .absolute()
-                        .left(px(2.))
-                        .top_0()
-                        .bottom_0()
-                        .flex()
-                        .items_center()
-                        .child(
-                            div()
-                                .id(rail_id)
-                                .test_support()
-                                .w(px(3.))
-                                .h(px(16.))
-                                .rounded_full()
-                                .bg(self.rail_color),
-                        ),
-                )
-            })
-    }
-}
-
-/// Builds a left-aligned sidebar or settings navigation button with reserved
-/// leading padding so the active 3 px inset left accent rail never overlaps
-/// icons or label text.
 pub fn nav_button(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
+    icon: Icon,
     active: bool,
     cx: &App,
-) -> NavButton {
-    let id: ElementId = id.into();
+) -> Button {
     let label: SharedString = label.into();
     let theme = cx.theme();
+    let accent = crate::theme::ensure_contrast(theme.primary, theme.list_active, 4.5);
+    let icon_color = if active {
+        accent
+    } else {
+        theme.muted_foreground
+    };
 
-    let button = Button::new(id.clone())
+    Button::new(id)
         .ghost()
         .small()
         .w_full()
-        .pl(px(10.))
-        .pr_2()
+        .h(ROW_H)
+        .px(px(8.))
+        .text_size(TEXT_BODY)
+        .font_weight(FontWeight::MEDIUM)
         .rounded(RADIUS_NAV)
+        .icon(icon.text_color(icon_color))
         .selected(active)
-        .when(active, |b| {
-            b.bg(theme.list_active)
-                .text_color(theme.primary)
-                .font_weight(FontWeight::SEMIBOLD)
-        })
+        .toggled(active)
+        .when(active, |b| b.bg(theme.list_active).text_color(accent))
         .accessibility_label(label.clone())
         .child(
             div()
@@ -307,14 +267,7 @@ pub fn nav_button(
                 .flex()
                 .items_center()
                 .child(text(label)),
-        );
-
-    NavButton {
-        id,
-        button,
-        active,
-        rail_color: theme.primary,
-    }
+        )
 }
 
 #[cfg(test)]
@@ -323,11 +276,8 @@ mod tests {
         use gpui_kit::{
             AppContext as _, AssetSource as _, Bounds, Context, IntoElement, ParentElement as _,
             Point, Render, Styled as _, TestAppContext, Window, WindowBounds, WindowOptions,
-            assets::IconName as AssetIconName,
-            base::test_support,
-            component::{ActiveTheme as _, Selectable as _},
-            div, px, size,
-            test::TestWindowExt as _,
+            assets::IconName as AssetIconName, base::test_support, component::ActiveTheme as _,
+            div, px, size, test::TestWindowExt as _,
         };
 
         use crate::views::{self, ExtraIcons, toast::StatusTone};
@@ -504,21 +454,24 @@ mod tests {
                     .flex()
                     .flex_col()
                     .child(views::nav_button(
-                        "nav-active-plain",
+                        "nav-active",
                         "Connection",
+                        views::extra_icon(AssetIconName::Plug),
                         true,
                         cx,
                     ))
-                    .child(views::nav_button("nav-inactive-plain", "Device", false, cx))
-                    .child(
-                        views::nav_button("nav-active-icon", "Contacts", true, cx)
-                            .icon(views::extra_icon(AssetIconName::Users)),
-                    )
+                    .child(views::nav_button(
+                        "nav-inactive",
+                        "Device",
+                        views::extra_icon(AssetIconName::SlidersHorizontal),
+                        false,
+                        cx,
+                    ))
             }
         }
 
         #[gpui_kit::test]
-        fn nav_button_active_rail_clears_label_and_icon_bounds(cx: &mut TestAppContext) {
+        fn nav_buttons_keep_labels_aligned_and_expose_selection(cx: &mut TestAppContext) {
             let (window, _view) = cx.update(|cx| {
                 gpui_kit::init(cx);
                 let bounds = Bounds {
@@ -541,88 +494,26 @@ mod tests {
             cx.update_window(window, |_, window, cx| {
                 window.render_frame(cx);
 
-                let plain_btn = window.find("nav-active-plain");
-                let plain_rail = window
-                    .try_find(gpui_kit::ElementId::from((
-                        gpui_kit::ElementId::from("nav-active-plain"),
-                        gpui_kit::SharedString::from("rail"),
-                    )))
-                    .expect("active plain nav button must render rail");
-                let inactive_btn = window.find("nav-inactive-plain");
-                let inactive_rail = window.try_find(gpui_kit::ElementId::from((
-                    gpui_kit::ElementId::from("nav-inactive-plain"),
-                    gpui_kit::SharedString::from("rail"),
-                )));
-                let icon_btn = window.find("nav-active-icon");
-                let icon_rail = window
-                    .try_find(gpui_kit::ElementId::from((
-                        gpui_kit::ElementId::from("nav-active-icon"),
-                        gpui_kit::SharedString::from("rail"),
-                    )))
-                    .expect("active icon nav button must render rail");
+                let active = window.find("nav-active");
+                let inactive = window.find("nav-inactive");
 
-                assert_eq!(plain_btn.label(), Some("Connection"));
-                assert_eq!(inactive_btn.label(), Some("Device"));
-                assert_eq!(icon_btn.label(), Some("Contacts"));
-                assert!(views::nav_button("check-active", "Active", true, cx).button.is_selected());
-                assert!(
-                    !views::nav_button("check-inactive", "Inactive", false, cx)
-                        .button
-                        .is_selected()
-                );
-                assert!(inactive_rail.is_none(), "inactive nav button must omit rail");
-
-                for (name, btn, rail) in [
-                    ("plain", &plain_btn, &plain_rail),
-                    ("icon", &icon_btn, &icon_rail),
-                ] {
-                    let b = btn.bounds();
-                    let r = rail.bounds();
-                    assert_eq!(
-                        r.origin.x - b.origin.x,
-                        px(2.),
-                        "{name} rail must sit 2px inside outer button (btn={b:?}, rail={r:?})"
-                    );
-                    assert_eq!(r.size.width, px(3.), "{name} rail width must be 3px");
-                    assert_eq!(r.size.height, px(16.), "{name} rail height must be 16px");
-                }
+                assert_eq!(active.label(), Some("Connection"));
+                assert_eq!(inactive.label(), Some("Device"));
+                assert_eq!(active.checked(), Some(true));
+                assert_eq!(inactive.checked(), Some(false));
+                assert_eq!(active.bounds().size.height, views::ROW_H);
+                assert_eq!(inactive.bounds().size.height, views::ROW_H);
 
                 let texts = test_support::texts(window);
-                let plain_labels: Vec<_> = texts
-                    .iter()
-                    .filter(|t| t.text() == "Connection")
-                    .collect();
-                let inactive_labels: Vec<_> =
-                    texts.iter().filter(|t| t.text() == "Device").collect();
-                let icon_labels: Vec<_> =
-                    texts.iter().filter(|t| t.text() == "Contacts").collect();
+                let left = |label: &str| {
+                    let mut matches = texts.iter().filter(|t| t.text() == label);
+                    let bounds = matches.next().expect("recorded nav label").bounds();
 
-                assert_eq!(plain_labels.len(), 1, "active plain label recorded once");
-                assert_eq!(inactive_labels.len(), 1, "inactive plain label recorded once");
-                assert_eq!(icon_labels.len(), 1, "active icon label recorded once");
+                    assert!(matches.next().is_none(), "duplicate label: {label}");
+                    bounds.left()
+                };
 
-                let plain_rail_right = plain_rail.bounds().right();
-                let plain_label_left = plain_labels[0].bounds().left();
-                assert!(
-                    plain_label_left >= plain_rail_right + px(4.),
-                    "plain label ({plain_label_left:?}) must clear active rail ({plain_rail_right:?})"
-                );
-                assert_eq!(
-                    plain_label_left,
-                    inactive_labels[0].bounds().left(),
-                    "active and inactive plain nav labels must align horizontally"
-                );
-
-                let icon_rail_right = icon_rail.bounds().right();
-                let icon_label_left = icon_labels[0].bounds().left();
-                assert!(
-                    icon_label_left > plain_label_left,
-                    "icon nav label ({icon_label_left:?}) must sit right of plain label ({plain_label_left:?}) leaving room for leading icon"
-                );
-                assert!(
-                    icon_label_left >= icon_rail_right + px(16.),
-                    "icon nav label ({icon_label_left:?}) must clear both rail ({icon_rail_right:?}) and icon"
-                );
+                assert_eq!(left("Connection"), left("Device"));
             })
             .expect("inspect nav button probe window");
         }

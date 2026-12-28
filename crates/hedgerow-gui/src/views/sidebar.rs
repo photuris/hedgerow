@@ -260,7 +260,6 @@ impl Sidebar {
                         Input::new(&self.search_input)
                             .id("search")
                             .aria_label("Search messages")
-                            .small()
                             .w_full(),
                     ),
             )
@@ -300,7 +299,7 @@ impl Sidebar {
         let card_bg = theme.secondary;
         let muted = theme.muted_foreground;
         let hover_bg = theme.list_hover;
-        let (badge_bg, badge_border, badge_fg, connecting, label, battery) = match &state {
+        let (badge_bg, badge_fg, connecting, label, battery) = match &state {
             ConnState::Connected(device) => {
                 let pill = format::pill_colors(theme.success, card_bg);
                 let battery = device.battery_mv.map(|mv| {
@@ -315,47 +314,21 @@ impl Sidebar {
                     (tier.icon(), format!("{pct}%"), color)
                 });
 
-                (
-                    pill.bg,
-                    pill.border,
-                    pill.fg,
-                    false,
-                    "Connected".to_string(),
-                    battery,
-                )
+                (pill.bg, pill.fg, false, "Connected".to_string(), battery)
             }
             ConnState::Connecting => {
                 let pill = format::pill_colors(theme.warning, card_bg);
 
-                (
-                    pill.bg,
-                    pill.border,
-                    pill.fg,
-                    true,
-                    "Connecting…".to_string(),
-                    None,
-                )
+                (pill.bg, pill.fg, true, "Connecting…".to_string(), None)
             }
             ConnState::Failed(reason) => {
                 let pill = format::pill_colors(theme.danger, card_bg);
 
-                (
-                    pill.bg,
-                    pill.border,
-                    pill.fg,
-                    false,
-                    format!("Failed: {reason}"),
-                    None,
-                )
+                (pill.bg, pill.fg, false, format!("Failed: {reason}"), None)
             }
-            ConnState::Disconnected => (
-                theme.muted,
-                theme.border,
-                muted,
-                false,
-                "Disconnected".to_string(),
-                None,
-            ),
+            ConnState::Disconnected => {
+                (theme.muted, muted, false, "Disconnected".to_string(), None)
+            }
         };
         let target_tab = match &state {
             ConnState::Connected(_) => SettingsTab::Device,
@@ -378,14 +351,14 @@ impl Sidebar {
             .flex_none()
             .mx(px(8.))
             .my(px(8.))
-            .p(px(10.))
-            .rounded(px(10.))
+            .p(px(8.))
+            .rounded(views::RADIUS_NAV)
             .bg(card_bg)
             .border_1()
             .border_color(theme.border)
             .flex()
             .items_center()
-            .gap(px(10.))
+            .gap(px(8.))
             .cursor_pointer()
             .hover(move |s| s.bg(hover_bg))
             .on_click(move |_, _, cx| {
@@ -400,11 +373,9 @@ impl Sidebar {
             .child(
                 div()
                     .flex_none()
-                    .size(px(28.))
-                    .rounded(px(8.))
+                    .size(px(24.))
+                    .rounded(px(6.))
                     .bg(badge_bg)
-                    .border_1()
-                    .border_color(badge_border)
                     .flex()
                     .items_center()
                     .justify_center()
@@ -437,7 +408,7 @@ impl Sidebar {
                             .test_support()
                             .flex()
                             .items_center()
-                            .gap(px(3.))
+                            .gap(px(8.))
                             .min_w_0()
                             .text_size(views::TEXT_CAPTION)
                             .text_color(muted)
@@ -448,9 +419,8 @@ impl Sidebar {
                                         .flex_none()
                                         .flex()
                                         .items_center()
-                                        .gap(px(3.))
+                                        .gap(px(4.))
                                         .text_color(color)
-                                        .child(views::text("·"))
                                         .child(
                                             views::extra_icon(icon_name)
                                                 .with_size(px(13.))
@@ -499,59 +469,23 @@ impl Sidebar {
         let theme = cx.theme();
         let active_bg = theme.list_active;
         let hover_bg = theme.list_hover;
-        let muted = theme.muted_foreground;
-        let primary = theme.primary;
         let badge_bg = theme.primary;
         let badge_fg = theme.primary_foreground;
         let row_surface = if selected { active_bg } else { theme.sidebar };
+        let muted = crate::theme::ensure_contrast(theme.muted_foreground, row_surface, 4.5);
         let ui_select = self.ui.clone();
         let row_id = views::keyed_id("thread-row", key.clone());
         let muted_id = views::keyed_id("muted", key);
-        let leading: AnyElement = match &summary.thread {
-            ThreadId::Channel(idx) => {
-                let icon_name = if *idx == 0 {
-                    AssetIconName::Radio
-                } else if summary.title.starts_with('#') {
-                    AssetIconName::Hash
-                } else {
-                    AssetIconName::Lock
-                };
-                let accent = views::categorical_color(&summary.title, theme);
-                let pill = format::pill_colors(accent, row_surface);
-
-                div()
-                    .flex_none()
-                    .size(px(24.))
-                    .rounded(px(6.))
-                    .bg(pill.bg)
-                    .border_1()
-                    .border_color(pill.border)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        views::extra_icon(icon_name)
-                            .with_size(px(13.))
-                            .text_color(pill.fg),
-                    )
-                    .into_any_element()
-            }
-            ThreadId::Contact(_) => {
-                views::monogram_avatar(&summary.title, 26., row_surface, cx).into_any_element()
-            }
-        };
+        let leading = views::thread_icon(&summary.thread, &summary.title, row_surface, cx);
 
         div()
             .id(row_id)
             .test_support()
             .aria_label(summary.title.clone())
             .aria_selected(selected)
-            .relative()
             .flex_none()
             .w_full()
-            .pl(px(10.))
-            .pr(px(8.))
-            .py(px(7.))
+            .p(px(8.))
             .rounded(views::RADIUS_CONTROL)
             .cursor_pointer()
             .when(selected, |d| d.bg(active_bg))
@@ -579,18 +513,6 @@ impl Sidebar {
             .flex()
             .items_center()
             .gap(px(8.))
-            .when(selected, |d| {
-                d.child(
-                    div()
-                        .absolute()
-                        .left(px(2.))
-                        .top_0()
-                        .bottom_0()
-                        .flex()
-                        .items_center()
-                        .child(div().w(px(3.)).h(px(20.)).rounded_full().bg(primary)),
-                )
-            })
             .child(leading)
             .child(
                 div()
@@ -799,6 +721,7 @@ impl Sidebar {
                                 .text_size(views::TEXT_CAPTION)
                                 .text_color(muted)
                                 .label("+")
+                                .accessibility_label("Add a channel")
                                 .tooltip("Add a channel")
                                 .on_click(move |_, _, cx| {
                                     ui_add_chan.update(cx, |ui, cx| {
@@ -878,8 +801,6 @@ impl Sidebar {
         let view = self.ui.read(cx).view.clone();
         let theme = cx.theme();
         let border = theme.border;
-        let contacts_tint = theme.blue;
-        let settings_tint = theme.cyan;
         let ui_contacts = self.ui.clone();
         let ui_settings = self.ui.clone();
         let settings_tip = format!("Settings ({})", format::chord(","));
@@ -898,10 +819,10 @@ impl Sidebar {
                 views::nav_button(
                     "nav-contacts",
                     "Contacts",
+                    views::extra_icon(AssetIconName::Users),
                     matches!(view, View::Contacts),
                     cx,
                 )
-                .icon(views::extra_icon(AssetIconName::Users).text_color(contacts_tint))
                 .on_click(move |_, _, cx| {
                     ui_contacts.update(cx, |ui, cx| {
                         ui.view = View::Contacts;
@@ -913,10 +834,10 @@ impl Sidebar {
                 views::nav_button(
                     "nav-settings",
                     "Settings",
+                    Icon::new(IconName::Settings),
                     matches!(view, View::Settings(_)),
                     cx,
                 )
-                .icon(Icon::new(IconName::Settings).text_color(settings_tint))
                 .tooltip(settings_tip)
                 .on_click(move |_, _, cx| {
                     ui_settings.update(cx, |ui, cx| {

@@ -469,7 +469,7 @@ impl Render for Connection {
             .when(cfg.transport == Transport::Ble, |d| {
                 d.child(
                     setting_row(cx)
-                        .child(row_label("Device name or address"))
+                        .child(row_label("Name or address"))
                         .child(
                             Input::new(&self.ble_device_input)
                                 .id("ble-device")
@@ -482,6 +482,7 @@ impl Render for Connection {
                             Button::new("ble-scan")
                                 .secondary()
                                 .small()
+                                .h(views::CONTROL_H)
                                 .label("Scan")
                                 .disabled(ui_test || self.scanning)
                                 .when_some(scan_title, |b, tip| b.tooltip(tip))
@@ -559,6 +560,7 @@ impl Render for Connection {
                             Button::new("serial-rescan")
                                 .secondary()
                                 .small()
+                                .h(views::CONTROL_H)
                                 .label("Rescan")
                                 .disabled(ui_test)
                                 .when_some(scan_title, |b, tip| b.tooltip(tip))
@@ -636,6 +638,7 @@ impl Render for Connection {
                         Button::new("conn-connect")
                             .secondary()
                             .small()
+                            .h(views::CONTROL_H)
                             .label("Connect")
                             .disabled(dirty || busy)
                             .when_some(connect_title, |b, tip| b.tooltip(tip))
@@ -648,6 +651,7 @@ impl Render for Connection {
                         Button::new("conn-disconnect")
                             .secondary()
                             .small()
+                            .h(views::CONTROL_H)
                             .label("Disconnect")
                             .disabled(!busy)
                             .on_click(move |_, _, _| {

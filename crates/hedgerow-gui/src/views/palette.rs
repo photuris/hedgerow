@@ -4,10 +4,9 @@
 use std::collections::HashSet;
 
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Entity, FocusHandle, FontWeight,
-    InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, ParentElement as _, Render,
-    Role, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
-    TestSupportExt as _, Window,
+    AnyElement, App, AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _,
+    IntoElement, KeyDownEvent, MouseButton, ParentElement as _, Render, Role, ScrollHandle,
+    StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _, Window,
     assets::IconName as AssetIconName,
     component::{
         ActiveTheme as _, Sizable as _,
@@ -580,7 +579,7 @@ impl Palette {
         } else {
             theme.popover
         };
-        let muted = theme.muted_foreground;
+        let muted = crate::theme::ensure_contrast(theme.muted_foreground, row_bg, 4.5);
         let primary = theme.primary;
         let hover_bg = theme.list_hover;
         let label = item.label.clone();
@@ -624,43 +623,28 @@ impl Palette {
             .test_support()
             .role(Role::Button)
             .aria_label(label.clone())
-            .relative()
+            .aria_selected(active)
             .flex_none()
             .w_full()
             .h(views::ROW_H)
-            .pl(px(12.))
-            .pr(px(10.))
+            .px(px(12.))
             .rounded(views::RADIUS_CONTROL)
             .flex()
             .items_center()
             .gap(px(8.))
             .cursor_pointer()
             .when(active, |d| d.bg(theme.list_active))
-            .hover(move |s| s.bg(hover_bg))
+            .when(!active, |d| d.hover(move |s| s.bg(hover_bg)))
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.activate_action(action.clone(), window, cx);
             }))
-            .when(active, |d| {
-                d.child(
-                    div()
-                        .id("palette-active-rail")
-                        .test_support()
-                        .absolute()
-                        .left(px(2.))
-                        .top_0()
-                        .bottom_0()
-                        .flex()
-                        .items_center()
-                        .child(div().w(px(3.)).h(px(16.)).rounded_full().bg(primary)),
-                )
-            })
             .child(leading)
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .overflow_hidden()
-                    .when(active, |d| d.font_weight(FontWeight::SEMIBOLD))
+                    .truncate()
                     .child(views::text(label)),
             )
             .when_some(item.detail.clone(), |d, detail| {
@@ -857,14 +841,16 @@ impl Render for Palette {
                     .test_support()
                     .flex_none()
                     .px(px(12.))
-                    .py(px(7.))
+                    .py(px(8.))
                     .border_t_1()
                     .border_color(border)
                     .text_size(views::TEXT_CAPTION)
                     .text_color(muted)
-                    .child(views::text(SharedString::from(
-                        "↑↓ navigate · ↵ select · Esc close",
-                    ))),
+                    .flex()
+                    .gap(px(16.))
+                    .child(views::text("↑↓ navigate"))
+                    .child(views::text("↵ select"))
+                    .child(views::text("Esc close")),
             );
 
         deferred(

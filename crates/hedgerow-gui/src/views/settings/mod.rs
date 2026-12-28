@@ -16,14 +16,14 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _, Window,
     assets::IconName as AssetIconName,
     component::{
-        ActiveTheme as _, Disableable as _, Icon, Sizable as _, Theme as KitTheme,
+        ActiveTheme as _, Disableable as _, Sizable as _,
         button::{Button, ButtonVariants as _},
         scroll::ScrollableElement as _,
         select::SelectItem,
     },
     div,
     prelude::FluentBuilder as _,
-    px,
+    px, relative,
 };
 use hedgerow_core::config::{Config, Transport};
 use hedgerow_core::session::Command;
@@ -62,14 +62,11 @@ fn tab_label(tab: SettingsTab) -> &'static str {
     }
 }
 
-/// Semantic tinted leading icon for a settings navigation tab.
-fn tab_icon(tab: SettingsTab, theme: &KitTheme) -> Icon {
+fn tab_icon(tab: SettingsTab) -> AssetIconName {
     match tab {
-        SettingsTab::Connection => views::extra_icon(AssetIconName::Plug).text_color(theme.blue),
-        SettingsTab::Device => {
-            views::extra_icon(AssetIconName::SlidersHorizontal).text_color(theme.green)
-        }
-        SettingsTab::Channels => views::extra_icon(AssetIconName::Hash).text_color(theme.magenta),
+        SettingsTab::Connection => AssetIconName::Plug,
+        SettingsTab::Device => AssetIconName::SlidersHorizontal,
+        SettingsTab::Channels => AssetIconName::Hash,
     }
 }
 
@@ -110,8 +107,9 @@ pub(super) fn setting_row(cx: &App) -> gpui_kit::Div {
     div()
         .flex()
         .items_center()
-        .gap(px(10.))
-        .px(px(10.))
+        .gap(px(8.))
+        .px(px(12.))
+        .min_h(views::ROW_H)
         .py(px(6.))
         .mb(px(4.))
         .rounded(views::RADIUS_CONTROL)
@@ -123,6 +121,7 @@ pub(super) fn row_label(label: impl Into<SharedString>) -> impl IntoElement {
     div()
         .flex_none()
         .w(px(LABEL_WIDTH))
+        .max_w(relative(0.4))
         .child(views::text(label))
 }
 
@@ -133,7 +132,7 @@ pub(super) fn action_row() -> gpui_kit::Div {
         .flex_wrap()
         .items_center()
         .gap(px(8.))
-        .my(px(10.))
+        .my(px(8.))
 }
 
 /// The config edits not yet saved. The TCP port is kept as typed, so an
@@ -370,11 +369,13 @@ impl Render for Settings {
         self.sync_tab(window, cx);
 
         let tab = Self::active_tab(&self.ui, cx);
-        let (ui_test, dirty) = {
+        let (ui_test, dirty, compact) = {
             let ui = self.ui.read(cx);
             let dirty = self.draft.read(cx).is_dirty(&ui.config);
+            let sidebar = if ui.sidebar_open { ui.sidebar_width } else { 0 };
+            let pane_width = window.viewport_size().width - px(sidebar as f32);
 
-            (ui.ui_test, dirty)
+            (ui.ui_test, dirty, pane_width < px(NAV_WIDTH + 360.))
         };
         let theme = cx.theme();
         let sidebar_bg = theme.sidebar;
@@ -408,32 +409,31 @@ impl Render for Settings {
             .min_w_0()
             .min_h_0()
             .flex()
+            .when(compact, |d| d.flex_col())
             .child(
                 div()
                     .id("settings-nav")
                     .test_support()
                     .flex_none()
-                    .w(px(NAV_WIDTH))
                     .flex()
-                    .flex_col()
+                    .when(!compact, |d| d.w(px(NAV_WIDTH)).flex_col().border_r_1())
+                    .when(compact, |d| d.border_b_1())
                     .gap(px(2.))
-                    .px(px(8.))
-                    .py(px(12.))
+                    .p(px(8.))
                     .bg(sidebar_bg)
-                    .border_r_1()
                     .border_color(border)
                     .children(TABS.into_iter().map(|t| {
                         let label = tab_label(t);
-                        let icon = tab_icon(t, theme);
                         let ui_tab = self.ui.clone();
 
                         views::nav_button(
                             views::keyed_id("settings-tab", label),
                             label,
+                            views::extra_icon(tab_icon(t)),
                             t == tab,
                             cx,
                         )
-                        .icon(icon)
+                        .when(compact, |b| b.flex_1().min_w_0().px(px(4.)))
                         .on_click(move |_, _, cx| {
                             ui_tab.update(cx, |ui, cx| {
                                 ui.view = View::Settings(t);
@@ -463,7 +463,8 @@ impl Render for Settings {
                                 div()
                                     .w_full()
                                     .max_w(px(PAGE_MAX_WIDTH))
-                                    .p(px(20.))
+                                    .mx_auto()
+                                    .p(views::GUTTER)
                                     .flex()
                                     .flex_col()
                                     .child(
@@ -485,8 +486,8 @@ impl Render for Settings {
                             .flex()
                             .items_center()
                             .gap(px(8.))
-                            .px(px(14.))
-                            .py(px(10.))
+                            .px(views::GUTTER)
+                            .py(px(8.))
                             .border_t_1()
                             .border_color(border)
                             .when(ui_test, |d| {
@@ -514,6 +515,7 @@ impl Render for Settings {
                                 Button::new("settings-close")
                                     .secondary()
                                     .small()
+                                    .h(views::CONTROL_H)
                                     .label("Close")
                                     .on_click(move |_, _, cx| {
                                         ui_close.update(cx, |ui, cx| ui.close_settings(cx));
@@ -524,6 +526,7 @@ impl Render for Settings {
                                 Button::new("settings-save")
                                     .primary()
                                     .small()
+                                    .h(views::CONTROL_H)
                                     .label("Save")
                                     .disabled(!dirty)
                                     .when(!dirty, |b| b.tooltip("No changes to save"))

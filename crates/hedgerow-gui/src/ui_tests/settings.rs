@@ -386,6 +386,38 @@ fn invalid_tcp_port_still_blocks_a_tcp_save(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn settings_controls_fit_when_the_window_narrows_and_widens(cx: &mut TestAppContext) {
+    use gpui_kit::{px, size};
+
+    let f = setup("settings:connection", cx);
+
+    for width in [375., 640., 1200.] {
+        cx.simulate_window_resize(f.window, size(px(width), px(800.)));
+        settle(cx, f.window);
+        cx.update_window(f.window, |_, window, _| {
+            let body = window.find("settings-body").bounds();
+            let nav = window.find("settings-nav").bounds();
+
+            if width < 1200. {
+                assert!(nav.bottom() <= body.top());
+            } else {
+                assert!(nav.right() <= body.left());
+            }
+
+            for id in ["ble-device", "ble-scan", "settings-save"] {
+                let bounds = window.find(id).bounds();
+
+                assert!(
+                    bounds.size.width > px(24.) && bounds.right() <= body.right(),
+                    "{id} at {width}px: {bounds:?} outside {body:?}"
+                );
+            }
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
 fn save_waits_for_a_change_then_closes_back_to_the_view_it_replaced(cx: &mut TestAppContext) {
     let f = setup("contacts", cx);
 

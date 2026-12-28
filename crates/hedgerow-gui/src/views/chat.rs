@@ -85,9 +85,15 @@ fn header_for(store: &Store, node: &str, thread: &ThreadId) -> ChatCacheHeader {
                 Some(c) => {
                     let kind = channel_kind(&c);
 
+                    let detail = if c.name == kind {
+                        format!("Slot {idx}")
+                    } else {
+                        format!("{kind} (slot {idx})")
+                    };
+
                     ChatCacheHeader {
                         title: c.name,
-                        detail: Some(format!("{kind} · Slot {idx}")),
+                        detail: Some(detail),
                         channel_slot: Some(*idx),
                         channel_kind: Some(kind),
                     }
@@ -110,7 +116,7 @@ fn header_for(store: &Store, node: &str, thread: &ThreadId) -> ChatCacheHeader {
                 Some(c) => ChatCacheHeader {
                     title: c.name,
                     detail: Some(format!(
-                        "{} · {}",
+                        "{} ({})",
                         c.kind.label(),
                         format::path_label(c.path_len)
                     )),
@@ -1461,7 +1467,6 @@ impl Chat {
         };
         let theme = cx.theme();
         let muted = theme.muted_foreground;
-        let secondary = theme.secondary;
         let border = theme.border;
 
         match row {
@@ -1490,20 +1495,14 @@ impl Chat {
                 .w_full()
                 .px(views::GUTTER)
                 .pt(px(12.))
-                .pb(px(6.))
+                .pb(px(8.))
                 .flex()
                 .items_center()
-                .gap(px(10.))
+                .gap(px(12.))
                 .child(div().flex_1().h(px(1.)).bg(border))
                 .child(
                     div()
                         .flex_none()
-                        .px(px(10.))
-                        .py(px(2.))
-                        .rounded_full()
-                        .bg(secondary)
-                        .border_1()
-                        .border_color(border)
                         .text_size(views::TEXT_CAPTION)
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(muted)
@@ -1854,32 +1853,15 @@ impl Render for Chat {
         } = header;
         let is_channel = matches!(self.target.thread, ThreadId::Channel(_));
         let header_badge: AnyElement = if is_channel {
-            let (icon_name, accent) = match channel_kind {
-                Some("Public") => (AssetIconName::Radio, primary),
-                Some("Hashtag") => (AssetIconName::Hash, views::categorical_color(&title, theme)),
-                _ => (AssetIconName::Lock, theme.magenta),
+            let icon = match channel_kind {
+                Some("Public") => AssetIconName::Radio,
+                Some("Hashtag") => AssetIconName::Hash,
+                _ => AssetIconName::Lock,
             };
-            let pill = format::pill_colors(accent, bg);
 
-            div()
-                .flex_none()
-                .w(px(26.))
-                .h(px(26.))
-                .rounded(px(7.))
-                .bg(pill.bg)
-                .border_1()
-                .border_color(pill.border)
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(
-                    views::extra_icon(icon_name)
-                        .with_size(px(14.))
-                        .text_color(pill.fg),
-                )
-                .into_any_element()
+            views::channel_icon(icon, &title, bg, cx)
         } else {
-            views::monogram_avatar(&title, 26., bg, cx).into_any_element()
+            views::monogram_avatar(&title, 24., bg, cx).into_any_element()
         };
         let is_muted = notify_mode == NotifyMode::Mute;
         let mute_tip = if is_muted {
@@ -1922,7 +1904,7 @@ impl Render for Chat {
                     .px(views::GUTTER)
                     .flex()
                     .items_center()
-                    .gap(px(10.))
+                    .gap(px(12.))
                     .border_b_1()
                     .border_color(border)
                     .child(header_badge)
@@ -2002,7 +1984,7 @@ impl Render for Chat {
                                 .flex()
                                 .flex_col()
                                 .items_center()
-                                .gap(px(10.))
+                                .gap(px(12.))
                                 .child(
                                     div()
                                         .w(px(48.))

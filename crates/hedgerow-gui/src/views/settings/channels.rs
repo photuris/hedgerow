@@ -2,12 +2,13 @@
 
 use gpui_kit::{
     AnyElement, AppContext as _, Context, Entity, FocusHandle, FontWeight, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, Styled as _, Subscription, TestSupportExt as _,
-    Window,
+    IntoElement, ParentElement as _, Pixels, Render, Styled as _, Subscription,
+    TestSupportExt as _, Window,
     component::{
         ActiveTheme as _, Disableable as _, IndexPath, Sizable as _,
         button::{Button, ButtonVariants as _},
         input::{Input, InputState},
+        scroll::ScrollableElement as _,
         select::{Select, SelectEvent, SelectState},
     },
     div,
@@ -28,6 +29,9 @@ use crate::views::{
     input::{Ownership, ValueSync},
     layers::{LayerStack, PRIORITY_CHANNEL},
 };
+
+const ACTIONS_WIDTH: Pixels = px(152.);
+const TABLE_MIN_WIDTH: Pixels = px(672.);
 
 /// Most bytes a channel name can use.
 const MAX_NAME_BYTES: usize = 31;
@@ -400,6 +404,7 @@ impl Render for Channels {
                                 .items_center()
                                 .gap(px(8.))
                                 .px(px(8.))
+                                .min_w(TABLE_MIN_WIDTH)
                                 .min_h(views::ROW_H)
                                 .bg(bg)
                                 .border_b_1()
@@ -422,7 +427,8 @@ impl Render for Channels {
                                         .child(views::text("Name")),
                                 )
                                 .child(div().w(px(76.)).flex_none().child(views::text("Kind")))
-                                .child(div().w(px(240.)).flex_none().child(views::text("Key"))),
+                                .child(div().w(px(240.)).flex_none().child(views::text("Key")))
+                                .child(div().flex_none().w(ACTIONS_WIDTH)),
                         )
                         .children(channels.iter().map(|ch| {
                             let idx = ch.idx;
@@ -455,6 +461,7 @@ impl Render for Channels {
                                 .items_center()
                                 .gap(px(8.))
                                 .px(px(8.))
+                                .min_w(TABLE_MIN_WIDTH)
                                 .min_h(views::ROW_H)
                                 .border_b_1()
                                 .border_color(border)
@@ -484,8 +491,6 @@ impl Render for Channels {
                                             .py(px(1.))
                                             .rounded_full()
                                             .bg(kind_pill.bg)
-                                            .border_1()
-                                            .border_color(kind_pill.border)
                                             .text_size(views::TEXT_EYEBROW)
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(kind_pill.fg)
@@ -501,61 +506,83 @@ impl Render for Channels {
                                         .text_color(muted)
                                         .child(views::text(shown_key)),
                                 )
-                                .child(views::labelled(
-                                    Button::new(("channel-toggle", slot))
-                                        .text()
-                                        .xsmall()
-                                        .text_size(views::TEXT_CAPTION)
-                                        .text_color(muted)
-                                        .label(toggle_label)
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            if let Some(at) =
-                                                this.shown.iter().position(|i| *i == idx)
-                                            {
-                                                this.shown.remove(at);
-                                            } else {
-                                                this.shown.push(idx);
-                                            }
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .w(ACTIONS_WIDTH)
+                                        .flex()
+                                        .items_center()
+                                        .justify_end()
+                                        .gap(px(8.))
+                                        .child(views::labelled(
+                                            Button::new(("channel-toggle", slot))
+                                                .text()
+                                                .xsmall()
+                                                .text_size(views::TEXT_CAPTION)
+                                                .text_color(muted)
+                                                .label(toggle_label)
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if let Some(at) =
+                                                        this.shown.iter().position(|i| *i == idx)
+                                                    {
+                                                        this.shown.remove(at);
+                                                    } else {
+                                                        this.shown.push(idx);
+                                                    }
 
-                                            cx.notify();
-                                        })),
-                                    toggle_label,
-                                ))
-                                .child(views::labelled(
-                                    Button::new(("channel-copy", slot))
-                                        .text()
-                                        .xsmall()
-                                        .text_size(views::TEXT_CAPTION)
-                                        .text_color(muted)
-                                        .label("Copy")
-                                        .on_click(move |_, _, cx| {
-                                            ui_copy.update(cx, |ui, cx| ui.copy(&copy_key, cx));
-                                        }),
-                                    "Copy",
-                                ))
-                                .child(views::labelled(
-                                    Button::new(("channel-remove", slot))
-                                        .danger()
-                                        .outline()
-                                        .xsmall()
-                                        .label("Remove")
-                                        .disabled(!connected)
-                                        .when_some(title, |b, tip| b.tooltip(tip))
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            if let Some(node) = &drawn {
-                                                let pending = this.ui.update(cx, |ui, cx| {
-                                                    Pending::open(ui, node, removed.clone(), cx)
-                                                });
+                                                    cx.notify();
+                                                })),
+                                            toggle_label,
+                                        ))
+                                        .child(views::labelled(
+                                            Button::new(("channel-copy", slot))
+                                                .text()
+                                                .xsmall()
+                                                .text_size(views::TEXT_CAPTION)
+                                                .text_color(muted)
+                                                .label("Copy")
+                                                .on_click(move |_, _, cx| {
+                                                    ui_copy.update(cx, |ui, cx| {
+                                                        ui.copy(&copy_key, cx)
+                                                    });
+                                                }),
+                                            "Copy",
+                                        ))
+                                        .child(views::labelled(
+                                            Button::new(("channel-remove", slot))
+                                                .danger()
+                                                .outline()
+                                                .xsmall()
+                                                .label("Remove")
+                                                .disabled(!connected)
+                                                .when_some(title, |b, tip| b.tooltip(tip))
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        if let Some(node) = &drawn {
+                                                            let pending =
+                                                                this.ui.update(cx, |ui, cx| {
+                                                                    Pending::open(
+                                                                        ui,
+                                                                        node,
+                                                                        removed.clone(),
+                                                                        cx,
+                                                                    )
+                                                                });
 
-                                                if let Some(pending) = pending {
-                                                    this.open_remove(pending, window, cx);
-                                                }
-                                            }
-                                        })),
-                                    "Remove",
-                                ))
+                                                            if let Some(pending) = pending {
+                                                                this.open_remove(
+                                                                    pending, window, cx,
+                                                                );
+                                                            }
+                                                        }
+                                                    },
+                                                )),
+                                            "Remove",
+                                        )),
+                                )
                         }))
-                    }),
+                    })
+                    .overflow_x_scrollbar(),
             )
             .child(self.add_form.1.clone())
             .when_some(confirm_layer, |d, layer| d.child(layer))
@@ -764,8 +791,8 @@ impl Render for AddChannel {
             .flex_col()
             .child(
                 div()
-                    .mt(px(18.))
-                    .mb(px(6.))
+                    .mt(px(16.))
+                    .mb(px(8.))
                     .text_size(views::TEXT_BODY)
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(views::text("Add channel")),
@@ -807,6 +834,7 @@ impl Render for AddChannel {
                             Button::new("new-key-generate")
                                 .secondary()
                                 .small()
+                                .h(views::CONTROL_H)
                                 .label("Generate")
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.generate_key(window, cx);
@@ -833,6 +861,7 @@ impl Render for AddChannel {
                     Button::new("channel-add")
                         .primary()
                         .small()
+                        .h(views::CONTROL_H)
                         .label("Add")
                         .disabled(!connected)
                         .when_some(title, |b, tip| b.tooltip(tip))

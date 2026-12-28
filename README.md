@@ -17,7 +17,7 @@ servers, repeater administration, and telemetry are not in it yet.
 - Shows channels and direct-message threads in a sidebar with an inset
   raised connection status card (click to open Device or Connection
   settings, with a quick Reconnect button when offline), unread badges,
-  channel previews with sender names, and an inset left active accent rail.
+  channel previews with sender names, and a soft highlight on the current thread.
   The window title shows the total unread count.
 - Virtualized chat view with 5-minute same-author message clustering,
   circular monogram avatars, hairline-flanked day separators, delivery
@@ -83,7 +83,7 @@ servers, repeater administration, and telemetry are not in it yet.
   Every change goes through a confirmation dialog that lists it.
 - Follows the Omarchy theme when it is present, else the system light or
   dark scheme, using theme-harmonized 6-hue chromaticity across sender
-  avatars, role icons, and tinted badges.
+  avatars, channel icons, and tinted badges.
 
 ## Layout
 

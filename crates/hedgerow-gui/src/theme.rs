@@ -605,6 +605,15 @@ pub fn apply(theme: Option<&Theme>, appearance: WindowAppearance, cx: &mut App) 
             kit.tokens.list_active = active.into();
         }
 
+        let muted_ink = ensure_contrast_on(
+            kit.muted_foreground,
+            &[bg, kit.sidebar, kit.secondary, kit.popover, kit.list_hover],
+            4.5,
+        );
+
+        kit.muted_foreground = muted_ink;
+        kit.tokens.muted_foreground = muted_ink.into();
+
         let link = ensure_contrast_on(kit.link, &[bg, kit.secondary], 4.5);
 
         kit.link = link;
@@ -1149,6 +1158,7 @@ mod tests {
                 &[
                     ("background", "#EFF1F5"),
                     ("foreground", "#4C4F69"),
+                    ("muted", "#B7B5AC"),
                     ("accent", "#1E66F5"),
                     ("red", "#D20F39"),
                     ("green", "#40A02B"),
@@ -1205,6 +1215,13 @@ mod tests {
                         kit.accent, kit.primary,
                         "{name}: hover fill `accent` must remain distinct from `primary`"
                     );
+
+                    for surface in [kit.background, kit.sidebar, kit.secondary, kit.list_hover] {
+                        assert!(
+                            contrast_ratio(kit.muted_foreground, surface) >= 4.5,
+                            "{name}"
+                        );
+                    }
 
                     let link_on_bg = contrast_ratio(kit.link, kit.background);
                     let link_on_sec = contrast_ratio(kit.link, kit.secondary);

@@ -1860,8 +1860,8 @@ mod chat_craft_and_perf {
         assert!(
             texts_in(cx, f.window, "pane-head")
                 .iter()
-                .any(|t| t == "Public · Slot 0"),
-            "channel header must display kind and slot metadata"
+                .any(|t| t == "Slot 0"),
+            "the Public title already identifies the kind, so the detail shows the slot"
         );
 
         let (hdr_before, full_before, inc_before) = cx.update(|cx| {
@@ -1927,7 +1927,7 @@ mod chat_craft_and_perf {
         assert!(
             texts_in(cx, f.window, "pane-head")
                 .iter()
-                .any(|t| t == "Chat · 2 hops"),
+                .any(|t| t == "Chat (2 hops)"),
             "DM header must display contact kind and route"
         );
 
@@ -1970,7 +1970,7 @@ mod chat_craft_and_perf {
         assert!(
             texts_in(cx, f.window, "pane-head")
                 .iter()
-                .any(|t| t == "Chat · 1 hop"),
+                .any(|t| t == "Chat (1 hop)"),
             "DM header detail must refresh after contact update"
         );
         assert_eq!(

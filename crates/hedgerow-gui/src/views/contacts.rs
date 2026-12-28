@@ -6,8 +6,8 @@ use std::rc::Rc;
 
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, FocusHandle, FontWeight, Hsla,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, RenderOnce, Styled as _,
-    Subscription, TestSupportExt as _, UniformListScrollHandle, Window,
+    InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, RenderOnce,
+    Styled as _, Subscription, TestSupportExt as _, UniformListScrollHandle, Window,
     assets::IconName as AssetIconName,
     component::{
         ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, Theme as KitTheme,
@@ -30,6 +30,9 @@ use crate::views::{
     input::{Ownership, ValueSync},
     layers::{LayerStack, PRIORITY_EXPORT, PRIORITY_IMPORT, PRIORITY_REMOVE_CONTACT},
 };
+
+const ACTIONS_WIDTH: Pixels = px(240.);
+const TABLE_MIN_WIDTH: Pixels = px(744.);
 
 /// Upper bound at which `meshcore-rs` 0.2.0 saturates `max_contacts`.
 ///
@@ -748,7 +751,6 @@ impl Render for Contacts {
         let border = theme.border;
         let muted = theme.muted_foreground;
         let list_active = theme.list_active;
-        let primary = theme.primary;
         let capacity_badge = max_contacts.and_then(|max| {
             let status = capacity_status(total, Some(max))?;
             let (label, color) = match status {
@@ -922,78 +924,84 @@ impl Render for Contacts {
                     .flex()
                     .flex_wrap()
                     .items_center()
-                    .gap(px(6.))
+                    .gap(px(8.))
                     .px(views::GUTTER)
-                    .py(px(10.))
+                    .py(px(12.))
                     .border_b_1()
                     .border_color(border)
                     .child(
-                        Input::new(&self.search_input)
-                            .id("contact-search")
-                            .aria_label("Search by name or key")
-                            .small()
-                            .w(px(220.)),
-                    )
-                    .children(
-                        KIND_CHIPS
-                            .into_iter()
-                            .enumerate()
-                            .map(|(ix, (chip, label))| {
-                                let active = self.kind == chip;
-                                let count = kind_counts[ix];
-                                let active_pill = chip
-                                    .and_then(|k| kind_accent(k, theme))
-                                    .map(|accent| format::pill_colors(accent, bg));
-                                let count_color = if active {
-                                    active_pill.map_or(muted, |p| p.fg)
-                                } else {
-                                    muted
-                                };
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                Input::new(&self.search_input)
+                                    .id("contact-search")
+                                    .aria_label("Search by name or key")
+                                    .w(px(240.)),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(2.))
+                                    .p(px(2.))
+                                    .rounded(views::RADIUS_CONTROL)
+                                    .bg(theme.sidebar)
+                                    .children(KIND_CHIPS.into_iter().enumerate().map(
+                                        |(ix, (chip, label))| {
+                                            let active = self.kind == chip;
+                                            let count = kind_counts[ix];
+                                            let count_color = if active {
+                                                crate::theme::ensure_contrast(
+                                                    muted,
+                                                    list_active,
+                                                    4.5,
+                                                )
+                                            } else {
+                                                muted
+                                            };
 
-                                Button::new(views::keyed_id("kind-chip", label))
-                                    .secondary()
-                                    .outline()
-                                    .small()
-                                    .rounded(px(14.))
-                                    .selected(active)
-                                    .when(active, |b| {
-                                        if let Some(pill) = active_pill {
-                                            b.bg(pill.bg)
-                                                .border_color(pill.border)
-                                                .text_color(pill.fg)
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                        } else {
-                                            b.bg(list_active)
-                                                .border_color(primary)
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                        }
-                                    })
-                                    .accessibility_label(label)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.kind = chip;
-                                        cx.notify();
-                                    }))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(6.))
-                                            .child(views::text(label))
-                                            .child(
-                                                div()
-                                                    .text_size(views::TEXT_EYEBROW)
-                                                    .text_color(count_color)
-                                                    .child(views::text(count.to_string())),
-                                            ),
-                                    )
-                            }),
+                                            Button::new(views::keyed_id("kind-chip", label))
+                                                .ghost()
+                                                .small()
+                                                .h(px(24.))
+                                                .rounded(px(6.))
+                                                .selected(active)
+                                                .toggled(active)
+                                                .when(active, |b| b.bg(list_active))
+                                                .accessibility_label(label)
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.kind = chip;
+                                                    cx.notify();
+                                                }))
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(6.))
+                                                        .child(views::text(label))
+                                                        .child(
+                                                            div()
+                                                                .text_size(views::TEXT_EYEBROW)
+                                                                .text_color(count_color)
+                                                                .child(views::text(
+                                                                    count.to_string(),
+                                                                )),
+                                                        ),
+                                                )
+                                        },
+                                    )),
+                            ),
                     )
-                    .child(div().flex_none().w(px(1.)).h(px(16.)).mx(px(2.)).bg(border))
-                    .child(div().flex_1())
                     .child(views::labelled(
                         Button::new("contact-import")
                             .secondary()
                             .small()
+                            .h(views::CONTROL_H)
                             .label("Import…")
                             .disabled(!connected)
                             .when_some(title, |b, tip| b.tooltip(tip))
@@ -1014,17 +1022,18 @@ impl Render for Contacts {
                         Button::new("contact-share-self")
                             .secondary()
                             .small()
+                            .h(views::CONTROL_H)
                             .label("Share my contact")
                             .disabled(!connected)
                             .when_some(title, |b, tip| b.tooltip(tip))
                             .on_click(send(Command::ExportContact(None))),
                         "Share my contact",
                     ))
-                    .child(div().flex_none().w(px(1.)).h(px(16.)).mx(px(2.)).bg(border))
                     .child(views::labelled(
                         Button::new("contact-advert")
                             .secondary()
                             .small()
+                            .h(views::CONTROL_H)
                             .label("Advert")
                             .disabled(!connected)
                             .when_some(title, |b, tip| b.tooltip(tip))
@@ -1035,6 +1044,7 @@ impl Render for Contacts {
                         Button::new("contact-flood-advert")
                             .secondary()
                             .small()
+                            .h(views::CONTROL_H)
                             .label("Flood advert")
                             .disabled(!connected)
                             .when_some(title, |b, tip| b.tooltip(tip))
@@ -1045,7 +1055,7 @@ impl Render for Contacts {
                         Button::new("contact-refresh")
                             .secondary()
                             .small()
-                            .icon(views::extra_icon(AssetIconName::RefreshCw).with_size(px(13.)))
+                            .h(views::CONTROL_H)
                             .label("Refresh")
                             .disabled(!connected)
                             .when_some(title, |b, tip| b.tooltip(tip))
@@ -1101,6 +1111,7 @@ impl Render for Contacts {
                             div()
                                 .id("contacts-table-head")
                                 .test_support()
+                                .min_w(TABLE_MIN_WIDTH)
                                 .flex_none()
                                 .flex()
                                 .items_center()
@@ -1124,12 +1135,14 @@ impl Render for Contacts {
                                 ))
                                 .child(div().w(px(70.)).flex_none().flex().justify_end().child(
                                     self.sort_header("sort-heard", "Heard", SortColumn::Heard, cx),
-                                )),
+                                ))
+                                .child(div().flex_none().w(ACTIONS_WIDTH)),
                         )
                         .child(
                             div()
                                 .relative()
                                 .flex_1()
+                                .min_w(TABLE_MIN_WIDTH)
                                 .min_h_0()
                                 .child(
                                     gpui_kit::uniform_list(
@@ -1159,7 +1172,8 @@ impl Render for Contacts {
                                 )
                                 .vertical_scrollbar(&self.scroll),
                         )
-                    }),
+                    })
+                    .overflow_x_scrollbar(),
             )
             .when_some(self.import_dialog.clone(), |d, dialog| d.child(dialog))
             .when_some(remove_layer, |d, layer| d.child(layer))
@@ -1235,7 +1249,7 @@ impl RenderOnce for ContactRow {
             .id(views::keyed_id("contact-row", public_key.clone()))
             .test_support()
             .w_full()
-            .h(px(36.))
+            .h(views::ROW_H)
             .flex()
             .items_center()
             .gap(px(8.))
@@ -1250,8 +1264,6 @@ impl RenderOnce for ContactRow {
                         .py(px(1.))
                         .rounded_full()
                         .bg(pill.bg)
-                        .border_1()
-                        .border_color(pill.border)
                         .text_size(views::TEXT_EYEBROW)
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(pill.fg)
@@ -1262,8 +1274,6 @@ impl RenderOnce for ContactRow {
                         .py(px(1.))
                         .rounded_full()
                         .bg(muted_surface)
-                        .border_1()
-                        .border_color(border)
                         .text_size(views::TEXT_EYEBROW)
                         .text_color(muted)
                         .child(views::text(kind_label))
@@ -1311,8 +1321,6 @@ impl RenderOnce for ContactRow {
                             .py(px(1.))
                             .rounded_full()
                             .bg(pill.bg)
-                            .border_1()
-                            .border_color(pill.border)
                             .text_size(views::TEXT_EYEBROW)
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(pill.fg)
@@ -1337,7 +1345,9 @@ impl RenderOnce for ContactRow {
             .child(
                 div()
                     .flex_none()
+                    .w(ACTIONS_WIDTH)
                     .flex()
+                    .justify_end()
                     .items_center()
                     .gap(px(4.))
                     .child(views::labelled(

@@ -4,7 +4,6 @@ use gpui_kit::{
     AnyElement, App, Context, Entity, FontWeight, Hsla, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, ScrollHandle, StatefulInteractiveElement as _, Styled as _,
     Subscription, Task, TestSupportExt as _, Window,
-    assets::IconName as AssetIconName,
     component::{
         ActiveTheme as _, Icon, IconName, Sizable as _, scroll::ScrollableElement as _,
         skeleton::Skeleton,
@@ -13,7 +12,7 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     px,
 };
-use hedgerow_core::model::{Channel, Message, SearchSnapshot, ThreadId};
+use hedgerow_core::model::{Channel, Message, SearchSnapshot};
 
 use crate::app::{ChatTarget, Ui, View};
 use crate::format::{self, PillColors};
@@ -421,14 +420,13 @@ fn render_skeleton(border: Hsla) -> impl IntoElement {
             div()
                 .id(("search-skeleton-card", ix))
                 .flex_none()
-                .p(px(10.))
-                .rounded(views::RADIUS_CONTROL)
-                .border_1()
+                .p(px(8.))
+                .border_b_1()
                 .border_color(border)
                 .flex()
                 .items_start()
-                .gap(px(10.))
-                .child(Skeleton::new().flex_none().size(px(26.)).rounded_full())
+                .gap(px(8.))
+                .child(Skeleton::new().flex_none().size(px(24.)).rounded_full())
                 .child(
                     div()
                         .flex_1()
@@ -492,39 +490,7 @@ fn render_hit(
     let id = hit.message.id;
     let row_key = u64::try_from(id).unwrap_or(0);
     let target = hit.target.clone();
-    let leading: AnyElement = match &hit.message.thread {
-        ThreadId::Channel(idx) => {
-            let icon_name = if *idx == 0 {
-                AssetIconName::Radio
-            } else if hit.title.starts_with('#') {
-                AssetIconName::Hash
-            } else {
-                AssetIconName::Lock
-            };
-            let accent = views::categorical_color(&hit.title, cx.theme());
-            let pill = format::pill_colors(accent, colors.bg);
-
-            div()
-                .flex_none()
-                .size(px(24.))
-                .rounded(px(6.))
-                .bg(pill.bg)
-                .border_1()
-                .border_color(pill.border)
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(
-                    views::extra_icon(icon_name)
-                        .with_size(px(13.))
-                        .text_color(pill.fg),
-                )
-                .into_any_element()
-        }
-        ThreadId::Contact(_) => {
-            views::monogram_avatar(&hit.title, 26., colors.bg, cx).into_any_element()
-        }
-    };
+    let leading = views::thread_icon(&hit.message.thread, &hit.title, colors.bg, cx);
 
     div()
         .id(("search-hit-row", row_key))
@@ -545,7 +511,7 @@ fn render_hit(
                 })
                 .flex()
                 .items_start()
-                .gap(px(10.))
+                .gap(px(8.))
                 .child(div().flex_none().pt(px(2.)).child(leading))
                 .child(
                     div()
