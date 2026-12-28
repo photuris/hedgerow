@@ -101,6 +101,9 @@ pub const TRAY_GAP: Pixels = px(6.);
 /// Tray gap plus the sheet's hairline border.
 pub const SHEET_INSET: Pixels = px(7.);
 
+/// Distance from the window's top and left edges to the sidebar toggle.
+pub const TOGGLE_INSET: Pixels = px(12.);
+
 /// Standard page gutter and padding.
 pub const GUTTER: Pixels = px(16.);
 

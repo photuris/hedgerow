@@ -487,14 +487,18 @@ fn sheet_and_controls_align_across_sidebar_collapse(cx: &mut TestAppContext) {
             assert_eq!(sheet.right(), px(width - 6.));
             assert_eq!(header.size.height, px(44.));
             assert_eq!(button.size, gpui_kit::size(px(28.), px(28.)));
-            assert_eq!(button.center(), point(px(29.), px(29.)));
+            assert_eq!(button.center(), point(px(26.), px(26.)));
             assert!(window.find("mark-unread").bounds().right() <= sheet.right());
 
             if open {
                 let search = window.find("search-wrap").bounds();
 
                 assert_eq!(search.size.height, px(28.));
-                assert_eq!(search.center().y, header.center().y);
+                assert_eq!(search.center().y, button.center().y);
+                assert_eq!(
+                    window.find("open-palette").bounds().center().y,
+                    button.center().y
+                );
                 assert_eq!(window.find("nav-settings").bounds().size.height, px(32.));
             }
         })

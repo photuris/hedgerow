@@ -471,7 +471,7 @@ fn settings_toggle_stays_under_the_pointer_after_clicks_and_resizes(cx: &mut Tes
             cx.update_window(f.window, |_, window, _| {
                 let toggle = window.find(id).bounds();
 
-                assert_eq!(toggle.center(), point(px(29.), px(29.)));
+                assert_eq!(toggle.center(), point(px(26.), px(26.)));
                 assert_eq!(toggle.size, size(px(28.), px(28.)));
             })
             .unwrap();

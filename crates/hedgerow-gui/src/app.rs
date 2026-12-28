@@ -2219,10 +2219,10 @@ impl Render for Shell {
                         .test_support()
                         .flex_none()
                         .h(views::BAR_H)
-                        .pt(px(1.))
-                        .px(px(8.))
+                        .pt(views::TOGGLE_INSET - views::SHEET_INSET)
+                        .pl(views::TOGGLE_INSET - views::SHEET_INSET)
                         .flex()
-                        .items_center()
+                        .items_start()
                         .border_b_1()
                         .border_color(border)
                         .child(sidebar_toggle(&self.ui, cx)),
